@@ -103,10 +103,10 @@ fn _pill(id: str, label: str, f_cat_ptr: int, f_cat_len: int) {
 fn render_catalog_page(f_cat_ptr: int, f_cat_len: int, q_ptr: int, q_len: int) {
     print("<section class=\"sec\">\n");
     print("<h2 class=\"center\">Libraries, Plugins &amp; Themes</h2>\n");
-    print("<p class=\"lead\">All <strong>54 pure-Atherium standard libraries</strong> (24 core modules in <a href=\"https://github.com/Deadstillplays/Atherium\" target=\"_blank\" rel=\"noopener\">Atherium</a> + 30 extra modules, 6 plugins &amp; 2 themes in <a href=\"https://github.com/Deadstillplays/AtheriumExtra\" target=\"_blank\" rel=\"noopener\">AtheriumExtra</a>) &mdash; searched and filtered live inside <code>site.wath</code>.</p>\n");
+    print("<p class=\"lead\">All <strong>55 pure-Atherium standard libraries</strong> (25 core modules including <code>ATHRE</code> &amp; <code>GC</code> in <a href=\"https://github.com/Deadstillplays/Atherium\" target=\"_blank\" rel=\"noopener\">Atherium</a> + 30 extra modules, 6 plugins &amp; 2 themes in <a href=\"https://github.com/Deadstillplays/AtheriumExtra\" target=\"_blank\" rel=\"noopener\">AtheriumExtra</a>) &mdash; searched and filtered live inside <code>site.wath</code>.</p>\n");
 
     // Search bar
-    print("<div class=\"filter-bar\"><span>&gt;</span><input id=\"wath-search\" type=\"text\" placeholder=\"Filter 54 .athlib modules, gc, plugins, themes, or repo...\" value=\"");
+    print("<div class=\"filter-bar\"><span>&gt;</span><input id=\"wath-search\" type=\"text\" placeholder=\"Filter 55 .athlib modules, athre, gc, plugins, themes, or repo...\" value=\"");
     for (let i: int = 0; i < q_len; i += 1) {
         let ch: int = load8(q_ptr + i) & 255;
         if (ch == 34) { print("&quot;"); }
@@ -123,17 +123,17 @@ fn render_catalog_page(f_cat_ptr: int, f_cat_len: int, q_ptr: int, q_len: int) {
 
     // Category filter pills
     print("<div class=\"cat-pills\">");
-    _pill("all",        "All (62)",          f_cat_ptr, f_cat_len);
-    _pill("repo_core",  "Atherium Core (24)", f_cat_ptr, f_cat_len);
+    _pill("all",        "All (63)",           f_cat_ptr, f_cat_len);
+    _pill("repo_core",  "Atherium Core (25)", f_cat_ptr, f_cat_len);
     _pill("repo_extra", "AtheriumExtra (38)", f_cat_ptr, f_cat_len);
-    _pill("libs",       "All Stdlibs (54)",  f_cat_ptr, f_cat_len);
-    _pill("core",       "Core & Math (15)",  f_cat_ptr, f_cat_len);
-    _pill("sys",        "Systems & HW (11)", f_cat_ptr, f_cat_len);
-    _pill("net",        "Net & Web (7)",     f_cat_ptr, f_cat_len);
-    _pill("data",       "Data & Text (9)",   f_cat_ptr, f_cat_len);
-    _pill("ui",         "UI & GFX (12)",     f_cat_ptr, f_cat_len);
-    _pill("plugin",     "Plugins (6)",       f_cat_ptr, f_cat_len);
-    _pill("theme",      "Themes (2)",        f_cat_ptr, f_cat_len);
+    _pill("libs",       "All Stdlibs (55)",   f_cat_ptr, f_cat_len);
+    _pill("core",       "Core & Math (15)",   f_cat_ptr, f_cat_len);
+    _pill("sys",        "Systems & HW (11)",  f_cat_ptr, f_cat_len);
+    _pill("net",        "Net & Web (7)",      f_cat_ptr, f_cat_len);
+    _pill("data",       "Data & Text (9)",    f_cat_ptr, f_cat_len);
+    _pill("ui",         "UI & GFX (13)",      f_cat_ptr, f_cat_len);
+    _pill("plugin",     "Plugins (6)",        f_cat_ptr, f_cat_len);
+    _pill("theme",      "Themes (2)",         f_cat_ptr, f_cat_len);
     print("</div>\n");
 
     // External GitHub repository links (zero files hosted in AtheriumWeb)
@@ -206,7 +206,8 @@ fn render_catalog_results(f_cat_ptr: int, f_cat_len: int, q_ptr: int, q_len: int
     _emit_item("data", 1, f_cat_ptr, f_cat_len, q_ptr, q_len, "template.athlib", "data", "8 fns · 5.2 KB",   "Fast variable-interpolation & conditional string template renderer", "https://github.com/Deadstillplays/AtheriumExtra/blob/main/libs/template.athlib", ilib);
     _emit_item("data", 1, f_cat_ptr, f_cat_len, q_ptr, q_len, "csv.athlib",      "data", "3 fns · 3.8 KB",   "RFC 4180 CSV & TSV streaming parser & writer", "https://github.com/Deadstillplays/AtheriumExtra/blob/main/libs/csv.athlib", ilib);
 
-    // --- UI, Graphics, Audio & Compute (12) ---
+    // --- UI, Graphics, Audio & Compute (13) ---
+    _emit_item("ui", 0, f_cat_ptr, f_cat_len, q_ptr, q_len, "athre.athlib",      "ui", "18 fns · 25.4 KB", "ATHRE (ATHerium REnderer): 2D/3D Smart I/O renderer with raycasting, shadows, reflections, AO & 2D SDF lights", "https://github.com/Deadstillplays/Atherium/blob/main/runtime/athre/athre.athlib", ilib);
     _emit_item("ui", 1, f_cat_ptr, f_cat_len, q_ptr, q_len, "ui.athlib",         "ui", "75 fns · 32.3 KB", "Full UI engine: spring/tweened scroll physics, easing, flex layout & hit-testing", "https://github.com/Deadstillplays/AtheriumExtra/blob/main/libs/ui.athlib", ilib);
     _emit_item("ui", 0, f_cat_ptr, f_cat_len, q_ptr, q_len, "gfx.athlib",        "ui", "54 fns · 43.2 KB", "Hybrid Vulkan + OpenGL 2D/3D renderer, f32 Z-buffer, Mat4 & textured rasterizer", "https://github.com/Deadstillplays/Atherium/blob/main/lib/gfx.athlib", ilib);
     _emit_item("ui", 1, f_cat_ptr, f_cat_len, q_ptr, q_len, "ui_widgets.athlib", "ui", "27 fns · 13.8 KB", "Stateful buttons, sliders, toggles, inputs, tabs & scrollbars", "https://github.com/Deadstillplays/AtheriumExtra/blob/main/libs/ui_widgets.athlib", ilib);
@@ -239,6 +240,6 @@ fn render_catalog_results(f_cat_ptr: int, f_cat_len: int, q_ptr: int, q_len: int
     } else {
         print("<p style=\"color:var(--dim);font-size:12px;margin-top:14px;\">Showing <strong>");
         print_int(g_cat_shown);
-        print("</strong> of 62 items &mdash; filtered directly in <code>site.wath</code> (hosted on GitHub).</p>\n");
+        print("</strong> of 63 items &mdash; filtered directly in <code>site.wath</code> (hosted on GitHub).</p>\n");
     }
 }

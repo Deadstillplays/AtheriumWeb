@@ -106,6 +106,7 @@ function compileGpuProgram(gl, rawSrc) {
     uW: gl.getUniformLocation(prog, 'u_w'),
     uH: gl.getUniformLocation(prog, 'u_h'),
     uArg0: gl.getUniformLocation(prog, 'u_arg0'),
+    uIo: gl.getUniformLocation(prog, 'u_io'),
     lastW: -1,
     lastH: -1,
   };
@@ -154,11 +155,13 @@ export async function loadWath(url) {
           if (n < cap) u8[dst + n] = 0;
           return BigInt(n);
         }
-        // SYS_GPU_DISPATCH_2D (0x97): R0=fn_pc, R1=w, R2=h, R3=arg0 -> 0 on GPU dispatch, -1 fallback
-        if (id === 0x97) {
+        // SYS_GPU_DISPATCH_2D (0x97) & SYS_GPU_DISPATCH_IO (0x98):
+        //   0x97: R0=fn_pc, R1=w, R2=h, R3=arg0
+        //   0x98: R0=fn_pc, R1=w, R2=h, R3=io_ptr (1024 B = 64 vec4 Smart I/O block -> u_io[64])
+        if (id === 0x97 || id === 0x98) {
           if (!curStage || !curStage.gl) return -1n;
           const fnPc = Number(r0) >>> 0;
-          const w = Number(r1) | 0, h = Number(r2) | 0, arg0 = Number(r3) | 0;
+          const w = Number(r1) | 0, h = Number(r2) | 0;
           if (w <= 0 || h <= 0) return -1n;
           const fragSrc = mod.gpuShaders.get(fnPc);
           if (!fragSrc) return -1n;
@@ -182,9 +185,18 @@ export async function loadWath(url) {
           }
           if (entry.lastW !== w) { if (entry.uW) gl.uniform1i(entry.uW, w); entry.lastW = w; }
           if (entry.lastH !== h) { if (entry.uH) gl.uniform1i(entry.uH, h); entry.lastH = h; }
-          if (entry.uArg0) gl.uniform1i(entry.uArg0, arg0);
+          if (id === 0x98) {
+            const ioPtr = Number(r3) >>> 0;
+            if (entry.uIo && ioPtr + 1024 <= mem.buffer.byteLength) {
+              gl.uniform4fv(entry.uIo, new Float32Array(mem.buffer, ioPtr, 256));
+            }
+            if (entry.uArg0) gl.uniform1i(entry.uArg0, 0);
+            curStage.lastBackend = 'athre-gpu';
+          } else {
+            if (entry.uArg0) gl.uniform1i(entry.uArg0, Number(r3) | 0);
+            curStage.lastBackend = 'gpu';
+          }
           gl.drawArrays(gl.TRIANGLES, 0, 3);
-          curStage.lastBackend = 'gpu';
           curStage.lastW = w;
           curStage.lastH = h;
           return 0n;
@@ -331,11 +343,10 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       depth: false,
       stencil: false,
       preserveDrawingBuffer: false,
-      desynchronized: true,
       powerPreference: 'high-performance',
     }) : null;
     if (gl) gl.viewport(0, 0, cvGl.width, cvGl.height);
-    const stage = { ctx2d, cv2d, gl, cvGl, glPrograms: new Map(), curProg: null, lastBackend: 'gpu', lastW: 0, lastH: 0 };
+    const stage = { ctx2d, cv2d, gl, cvGl, glPrograms: new Map(), curProg: null, lastBackend: 'athre-gpu', lastW: 0, lastH: 0 };
 
     const fpsEl = document.getElementById('wath-fps');
     lastFpsT = performance.now();
@@ -363,7 +374,9 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
                      : (stage.lastW === 1920) ? '1920x1080 (1080p)'
                      : (stage.lastW === 1280) ? '1280x720 (720p)'
                      : `${stage.lastW}x${stage.lastH}`;
-        const modeTag = stage.lastBackend === 'gpu'
+        const modeTag = stage.lastBackend === 'athre-gpu'
+          ? 'ATHRE Smart I/O GPU (.athbin -> VS+FS GLSL ES 3.00)'
+          : stage.lastBackend === 'gpu'
           ? 'GPU WebGL2 (.athbin -> VS+FS GLSL ES 3.00)'
           : 'CPU Wasm SIMD128 (fb_blit)';
         if (fpsEl) fpsEl.textContent = `${fps} FPS · ${mpix} MPix/s · ${avgMs.toFixed(1)} ms/call · ${dimTag} · ${modeTag}`;

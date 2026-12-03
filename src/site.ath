@@ -64,8 +64,8 @@ fn render_header(route_p: int, route_l: int, theme_p: int, theme_l: int, meta_p:
     print("    <nav class=\"nav\">\n");
     _nav_link(route_p, route_l, "home",      "&gt;Overview");
     _nav_link(route_p, route_l, "features",  "&gt;Features");
-    _nav_link(route_p, route_l, "wath",      "&gt;WATH 4K Live");
-    _nav_link(route_p, route_l, "libraries", "&gt;Libraries (54)");
+    _nav_link(route_p, route_l, "wath",      "&gt;ATHRE 4K Live");
+    _nav_link(route_p, route_l, "libraries", "&gt;Libraries (55)");
     _nav_link(route_p, route_l, "studio",    "&gt;Ecosystem");
     _nav_link(route_p, route_l, "license",   "&gt;License v2.0");
     print("    </nav>\n");
@@ -104,8 +104,8 @@ fn render_home() {
 
     print("  <div class=\"stats-strip\">\n");
     print("    <div class=\"stat-card\"><span class=\"stat-num\">6</span><span class=\"stat-lbl\">Targets (JIT / Thr / x64 / ARM64 / Wasm / GPU)</span></div>\n");
-    print("    <div class=\"stat-card\"><span class=\"stat-num\">54</span><span class=\"stat-lbl\">Pure-Atherium Libs (24 Core + 30 Extra)</span></div>\n");
-    print("    <div class=\"stat-card\"><span class=\"stat-num\">4K</span><span class=\"stat-lbl\">Native Browser Shaders (.athbin &rarr; GLSL)</span></div>\n");
+    print("    <div class=\"stat-card\"><span class=\"stat-num\">55</span><span class=\"stat-lbl\">Pure-Atherium Libs (25 Core + 30 Extra)</span></div>\n");
+    print("    <div class=\"stat-card\"><span class=\"stat-num\">ATHRE</span><span class=\"stat-lbl\">2D + 3D Smart I/O Raycasting Renderer</span></div>\n");
     print("    <div class=\"stat-card\"><span class=\"stat-num\">0</span><span class=\"stat-lbl\">External Deps (Zero LLVM / libc / libm)</span></div>\n");
     print("  </div>\n");
 
@@ -118,11 +118,11 @@ fn render_home() {
     print("  </div>\n");
 
     print("  <div class=\"grid-3\">\n");
-    print("    <div class=\"card\"><span class=\"tag hi\">NEW · 4K GPU</span><h4>.athbin &rarr; GLSL ES 3.00 Compiler</h4><p>Pure-Atherium pixel kernels passed to <code>gpu_dispatch_2d</code> compile directly from bytecode to GLSL ES 3.00 in <code>WATH_SEC_GPU</code> for native 1080p &amp; 4K UHD WebGL2 speed.</p></div>\n");
-    print("    <div class=\"card\"><span class=\"tag hi\">NEW · SIMD128</span><h4>WebAssembly SIMD128 + Relooper</h4><p>All 26 <code>v4f_*</code>/<code>v4i_*</code>/<code>v128_*</code> opcodes lower directly to native Wasm <code>0xFD</code> SIMD128 with structured nested loops &amp; pure-Wasm Estrin trig.</p></div>\n");
+    print("    <div class=\"card\"><span class=\"tag hi\">NEW · ATHRE</span><h4>ATHRE 2D &amp; 3D Renderer</h4><p>Unified pure-Atherium renderer (<code>runtime/athre</code>) with 3D raycasting, analytical shadows, reflections, AO, ACES tone mapping &amp; 2D dynamic lighting over a 1 KiB Smart I/O block.</p></div>\n");
+    print("    <div class=\"card\"><span class=\"tag hi\">NEW · 4K GPU</span><h4>Optimizing .athbin &rarr; GLSL Compiler</h4><p>9 compiler passes (VS uniform hoisting, FMA fusion, SROA, structured CFG, min/max if-conv, direct <code>u_io[64]</code>) compile pure Atherium shaders to native 1080p/4K WebGL2.</p></div>\n");
     print("    <div class=\"card\"><span class=\"tag hi\">NEW · GC</span><h4>Opt-In Mark-and-Sweep GC</h4><p>Clean, zero-breakage pure-Atherium Garbage Collector in <code>runtime/gc</code> (<code>use gc;</code>) with scoped roots, cycle-safe tracing &amp; address-ordered free coalescing.</p></div>\n");
     print("    <div class=\"card\"><span class=\"tag\">ARM64 + x64</span><h4>Zero-Libc Native ELF64</h4><p>Direct Linux x86-64 (AVX1/SSE2/BMI2) and AArch64 (NEON + LL/SC atomics) emitters with embedded freestanding runtime &amp; <code>&lt;= 1.0 ULP</code> zero-libm math.</p></div>\n");
-    print("    <div class=\"card\"><span class=\"tag\">54 LIBS</span><h4>Core + AtheriumExtra</h4><p>24 essential core stdlibs live in <code>Atherium</code>; 30 extended modules (UI, audio, image, tensor, HTTP, regex, ECS) + plugins &amp; themes live in <code>AtheriumExtra</code>.</p></div>\n");
+    print("    <div class=\"card\"><span class=\"tag\">55 LIBS</span><h4>Core + AtheriumExtra</h4><p>25 essential core stdlibs live in <code>Atherium</code>; 30 extended modules (UI, audio, image, tensor, HTTP, regex, ECS) + plugins &amp; themes live in <code>AtheriumExtra</code>.</p></div>\n");
     print("    <div class=\"card\"><span class=\"tag\">IDE</span><h4>Atherium Studio</h4><p>100% pure-Atherium desktop IDE with OpenGL 3.3 / GLES 3.0 iGPU rendering, moveable Explorer/Terminal splitters, plugins, themes &amp; autocomplete.</p></div>\n");
     print("  </div>\n");
     print("</section>\n");
@@ -238,19 +238,25 @@ fn render_wath_live(demo_id: int, meta_p: int, meta_l: int) {
     print(" ms</span></div>\n");
     print("  </div>\n");
 
-    // Interactive 1080p / 4K GPU + Wasm SIMD128 controls
-    print("  <h3 class=\"subhead\" style=\"margin-top:22px;\">&gt;1. Pure-Atherium 2D Shader Canvas (gpu_dispatch_2d / 0x97 &amp; fb_blit / 0x7D)</h3>\n");
+    // Interactive 1080p / 4K ATHRE 3D/2D + GPU + Wasm SIMD128 controls
+    print("  <h3 class=\"subhead\" style=\"margin-top:22px;\">&gt;1. ATHRE 3D &amp; 2D + Shader Canvas (Smart I/O 0x98 / gpu_dispatch_2d 0x97 / fb_blit 0x7D)</h3>\n");
     print("  <div class=\"ctrl-group\">\n");
     print("    <div class=\"cat-pills\">\n");
     print("      <button type=\"button\" class=\"cat-pill");
     if (demo_id == 0) { print(" active"); }
-    print("\" data-wath-demo=\"0\">Plasma Wave</button>\n");
+    print("\" data-wath-demo=\"0\">ATHRE 3D Raytracer</button>\n");
     print("      <button type=\"button\" class=\"cat-pill");
     if (demo_id == 1) { print(" active"); }
-    print("\" data-wath-demo=\"1\">Mandelbrot Fractal</button>\n");
+    print("\" data-wath-demo=\"1\">ATHRE 2D Shadows</button>\n");
     print("      <button type=\"button\" class=\"cat-pill");
     if (demo_id == 2) { print(" active"); }
-    print("\" data-wath-demo=\"2\">Procedural Terrain</button>\n");
+    print("\" data-wath-demo=\"2\">Plasma Wave</button>\n");
+    print("      <button type=\"button\" class=\"cat-pill");
+    if (demo_id == 3) { print(" active"); }
+    print("\" data-wath-demo=\"3\">Mandelbrot Fractal</button>\n");
+    print("      <button type=\"button\" class=\"cat-pill");
+    if (demo_id == 4) { print(" active"); }
+    print("\" data-wath-demo=\"4\">Procedural Terrain</button>\n");
     print("    </div>\n");
     print("    <div class=\"cat-pills\">\n");
     print("      <button type=\"button\" class=\"cat-pill\" data-wath-res=\"0\">320x180</button>\n");
@@ -345,7 +351,7 @@ fn render_footer() {
     print("<hr class=\"ascii-rule dim\">\n");
     print("<footer>\n");
     print("  <div class=\"foot-left\"><img src=\"assets/atherium-logo.png\" alt=\"Atherium\"><span>ATHERIUM v0.27.0 &mdash; Copyright (c) 2026 Deadstillplays &mdash; Rendered 100% in WebAtherium (.wath)</span></div>\n");
-    print("  <div class=\"foot-links\"><a href=\"#wath\" data-wath-nav=\"wath\">WATH 4K</a> &nbsp;|&nbsp; <a href=\"#libraries\" data-wath-nav=\"libraries\">54 Libraries</a> &nbsp;|&nbsp; <a href=\"https://github.com/Deadstillplays/AtheriumExtra\" target=\"_blank\" rel=\"noopener\">AtheriumExtra</a> &nbsp;|&nbsp; <a href=\"#license\" data-wath-nav=\"license\">License v2.0</a></div>\n");
+    print("  <div class=\"foot-links\"><a href=\"#wath\" data-wath-nav=\"wath\">ATHRE 4K</a> &nbsp;|&nbsp; <a href=\"#libraries\" data-wath-nav=\"libraries\">55 Libraries</a> &nbsp;|&nbsp; <a href=\"https://github.com/Deadstillplays/AtheriumExtra\" target=\"_blank\" rel=\"noopener\">AtheriumExtra</a> &nbsp;|&nbsp; <a href=\"#license\" data-wath-nav=\"license\">License v2.0</a></div>\n");
     print("</footer>\n");
     print("</div>\n");
 }
