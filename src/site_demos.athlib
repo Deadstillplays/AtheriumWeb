@@ -104,19 +104,25 @@ fn shade_terrain(x: int, y: int, w: int, h: int, tick: int) -> int {
     let fx: int = wx & 15;
     let fy: int = wy & 15;
 
-    let ha: int = (gx * 374761393) + (gy * 668265263);
+    // Precompute grid hash terms once per octave (cuts 32-bit integer multiplies by 2x on iGPUs!)
+    let gxh: int = gx * 374761393;
+    let gx1: int = gxh + 374761393;
+    let gyh: int = gy * 668265263;
+    let gy1: int = gyh + 668265263;
+
+    let ha: int = gxh + gyh;
     ha = (ha ^ (ha >>> 13)) * 1274126177;
     let a: int = (ha ^ (ha >>> 16)) & 255;
 
-    let hb: int = ((gx + 1) * 374761393) + (gy * 668265263);
+    let hb: int = gx1 + gyh;
     hb = (hb ^ (hb >>> 13)) * 1274126177;
     let b: int = (hb ^ (hb >>> 16)) & 255;
 
-    let hc: int = (gx * 374761393) + ((gy + 1) * 668265263);
+    let hc: int = gxh + gy1;
     hc = (hc ^ (hc >>> 13)) * 1274126177;
     let c: int = (hc ^ (hc >>> 16)) & 255;
 
-    let hd: int = ((gx + 1) * 374761393) + ((gy + 1) * 668265263);
+    let hd: int = gx1 + gy1;
     hd = (hd ^ (hd >>> 13)) * 1274126177;
     let d: int = (hd ^ (hd >>> 16)) & 255;
 
@@ -130,19 +136,24 @@ fn shade_terrain(x: int, y: int, w: int, h: int, tick: int) -> int {
     let fx2: int = wx & 3;
     let fy2: int = wy & 3;
 
-    let h2a: int = (gx2 * 374761393) + (gy2 * 668265263);
+    let gxh2: int = gx2 * 374761393;
+    let gx21: int = gxh2 + 374761393;
+    let gyh2: int = gy2 * 668265263;
+    let gy21: int = gyh2 + 668265263;
+
+    let h2a: int = gxh2 + gyh2;
     h2a = (h2a ^ (h2a >>> 13)) * 1274126177;
     let a2: int = (h2a ^ (h2a >>> 16)) & 255;
 
-    let h2b: int = ((gx2 + 1) * 374761393) + (gy2 * 668265263);
+    let h2b: int = gx21 + gyh2;
     h2b = (h2b ^ (h2b >>> 13)) * 1274126177;
     let b2: int = (h2b ^ (h2b >>> 16)) & 255;
 
-    let h2c: int = (gx2 * 374761393) + ((gy2 + 1) * 668265263);
+    let h2c: int = gxh2 + gy21;
     h2c = (h2c ^ (h2c >>> 13)) * 1274126177;
     let c2: int = (h2c ^ (h2c >>> 16)) & 255;
 
-    let h2d: int = ((gx2 + 1) * 374761393) + ((gy2 + 1) * 668265263);
+    let h2d: int = gx21 + gy21;
     h2d = (h2d ^ (h2d >>> 13)) * 1274126177;
     let d2: int = (h2d ^ (h2d >>> 16)) & 255;
 

@@ -122,16 +122,28 @@ export async function loadWath(url) {
   const enc = new TextEncoder();
 
   let mem = null;
+  let memBuf = null;
+  let memU8 = null;
+  let memDv = null;
   let curArgs = [];
   let outChunks = [];
-  let curStage = null; // { ctx2d, cv2d, gl, cvGl, glPrograms, lastBackend, lastW, lastH }
+  let curStage = null; // { ctx2d, cv2d, gl, cvGl, glPrograms, lastBackend, lastW, lastH, timerExt, timerRing, ... }
   let curImageData = null;
   const t0 = BigInt(Math.floor(performance.now() * 1e6));
+
+  function syncMemViews() {
+    if (memBuf !== mem.buffer) {
+      memBuf = mem.buffer;
+      memU8 = new Uint8Array(memBuf);
+      memDv = new DataView(memBuf);
+    }
+  }
 
   const env = {
     wath: {
       print_str: (ptr, len) => {
-        outChunks.push(dec.decode(new Uint8Array(mem.buffer, ptr >>> 0, len >>> 0)));
+        syncMemViews();
+        outChunks.push(dec.decode(memU8.subarray(ptr >>> 0, (ptr >>> 0) + (len >>> 0))));
       },
       print_int: (v) => { outChunks.push(v.toString()); },
       print_float: (v) => { outChunks.push(String(v)); },
@@ -141,8 +153,9 @@ export async function loadWath(url) {
       sin: Math.sin,
       cos: Math.cos,
       sys: (id, r0, r1, r2, r3) => {
-        const u8 = new Uint8Array(mem.buffer);
-        const dv = new DataView(mem.buffer);
+        syncMemViews();
+        const u8 = memU8;
+        const dv = memDv;
         // SYS_ARG_COUNT (0x2D)
         if (id === 0x2D) return BigInt(curArgs.length);
         // SYS_ARG_GET (0x2E)
@@ -187,11 +200,11 @@ export async function loadWath(url) {
           if (entry.lastH !== h) { if (entry.uH) gl.uniform1i(entry.uH, h); entry.lastH = h; }
           if (id === 0x98) {
             const ioPtr = Number(r3) >>> 0;
-            if (entry.uIo && ioPtr + 1024 <= mem.buffer.byteLength) {
-              if (!curStage.ioView || curStage.ioBuf !== mem.buffer || curStage.ioPtr !== ioPtr) {
-                curStage.ioBuf = mem.buffer;
+            if (entry.uIo && ioPtr + 1024 <= memBuf.byteLength) {
+              if (!curStage.ioView || curStage.ioBuf !== memBuf || curStage.ioPtr !== ioPtr) {
+                curStage.ioBuf = memBuf;
                 curStage.ioPtr = ioPtr;
-                curStage.ioView = new Float32Array(mem.buffer, ioPtr, 256);
+                curStage.ioView = new Float32Array(memBuf, ioPtr, 256);
               }
               gl.uniform4fv(entry.uIo, curStage.ioView);
             }
@@ -201,7 +214,33 @@ export async function loadWath(url) {
             if (entry.uArg0) gl.uniform1i(entry.uArg0, Number(r3) | 0);
             curStage.lastBackend = 'gpu';
           }
+          // Non-blocking async GPU timer query (reads completed queries from prior frames)
+          let activeQ = null;
+          if (curStage.timerExt) {
+            const ext = curStage.timerExt;
+            if (curStage.pendingQueries.length > 0) {
+              const oldest = curStage.pendingQueries[0];
+              if (gl.getQueryParameter(oldest, gl.QUERY_RESULT_AVAILABLE)) {
+                curStage.pendingQueries.shift();
+                const disjoint = gl.getParameter(ext.GPU_DISJOINT_EXT);
+                if (!disjoint) {
+                  const ns = gl.getQueryParameter(oldest, gl.QUERY_RESULT);
+                  curStage.gpuMsSum += ns * 1e-6;
+                  curStage.gpuMsCnt++;
+                }
+                curStage.freeQueries.push(oldest);
+              }
+            }
+            if (curStage.pendingQueries.length < 4) {
+              activeQ = curStage.freeQueries.length > 0 ? curStage.freeQueries.pop() : gl.createQuery();
+              gl.beginQuery(ext.TIME_ELAPSED_EXT, activeQ);
+            }
+          }
           gl.drawArrays(gl.TRIANGLES, 0, 3);
+          if (activeQ) {
+            gl.endQuery(curStage.timerExt.TIME_ELAPSED_EXT);
+            curStage.pendingQueries.push(activeQ);
+          }
           curStage.lastW = w;
           curStage.lastH = h;
           return 0n;
@@ -322,15 +361,42 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
 
   const metaLine = `${app.meta.crc32_hex}|${app.meta.total_bytes}|${app.meta.wasm_bytes}|${app.meta.athbin_bytes}|${app.meta.mem_pages}|${app.meta.boot_ms}|${app.meta.gpu_shader_count}`;
   let rafId = 0;
+  let activeStage = null;
   let frameTick = 0;
   let lastFpsT = performance.now();
   let fpsFrames = 0;
 
   function stopAnim() {
     if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    if (activeStage) {
+      const gl = activeStage.gl;
+      if (gl) {
+        for (const q of activeStage.pendingQueries) gl.deleteQuery(q);
+        for (const q of activeStage.freeQueries) gl.deleteQuery(q);
+        for (const e of activeStage.glPrograms.values()) {
+          if (e && e.prog) gl.deleteProgram(e.prog);
+        }
+        activeStage.glPrograms.clear();
+        const lose = gl.getExtension('WEBGL_lose_context');
+        if (lose) lose.loseContext();
+      }
+      activeStage = null;
+    }
+  }
+
+  function resetFpsWindow() {
+    lastFpsT = performance.now();
+    fpsFrames = 0;
+    if (activeStage) {
+      activeStage.gpuMsSum = 0;
+      activeStage.gpuMsCnt = 0;
+    }
   }
 
   function syncCanvasPills() {
+    root.querySelectorAll('[data-wath-demo]').forEach((b) => {
+      b.classList.toggle('active', b.getAttribute('data-wath-demo') === state.demo);
+    });
     root.querySelectorAll('[data-wath-res]').forEach((b) => {
       b.classList.toggle('active', b.getAttribute('data-wath-res') === state.res);
     });
@@ -347,33 +413,47 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     syncCanvasPills();
 
     const ctx2d = cv2d ? cv2d.getContext('2d', { alpha: false }) : null;
+    // Standard triple-buffered WebGL2 context (avoids Linux Wayland desynchronized front-buffer stalls)
     const gl = cvGl ? cvGl.getContext('webgl2', {
       alpha: false,
       antialias: false,
       depth: false,
       stencil: false,
       preserveDrawingBuffer: false,
-      desynchronized: true,
       powerPreference: 'high-performance',
     }) : null;
-    if (gl) gl.viewport(0, 0, cvGl.width, cvGl.height);
-    const stage = { ctx2d, cv2d, gl, cvGl, glPrograms: new Map(), curProg: null, ioBuf: null, ioPtr: -1, ioView: null, lastBackend: 'athre-gpu', lastW: 0, lastH: 0 };
+    let timerExt = null;
+    if (gl) {
+      gl.viewport(0, 0, cvGl.width, cvGl.height);
+      gl.disable(gl.DITHER);
+      gl.disable(gl.BLEND);
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.STENCIL_TEST);
+      gl.disable(gl.CULL_FACE);
+      timerExt = gl.getExtension('EXT_disjoint_timer_query_webgl2');
+    }
+    const stage = {
+      ctx2d, cv2d, gl, cvGl,
+      glPrograms: new Map(), curProg: null,
+      ioBuf: null, ioPtr: -1, ioView: null,
+      timerExt, pendingQueries: [], freeQueries: [],
+      gpuMsSum: 0, gpuMsCnt: 0,
+      lastBackend: 'athre-gpu', lastW: 0, lastH: 0
+    };
+    activeStage = stage;
 
     const fpsEl = document.getElementById('wath-fps');
     lastFpsT = performance.now();
     fpsFrames = 0;
-    let sumMs = 0;
     const frameArgs = ['frame', state.demo, '0', state.res, state.backend];
 
     const step = () => {
-      if (!document.getElementById('wath-canvas') && !document.getElementById('wath-gl-canvas')) { stopAnim(); return; }
-      const t0 = performance.now();
+      if ((cvGl && !cvGl.isConnected) && (cv2d && !cv2d.isConnected)) { stopAnim(); return; }
       frameArgs[1] = state.demo;
       frameArgs[2] = String(frameTick++);
       frameArgs[3] = state.res;
       frameArgs[4] = state.backend;
       app.invokeFrame(frameArgs, stage);
-      sumMs += performance.now() - t0;
       fpsFrames++;
       const now = performance.now();
       if (now - lastFpsT >= 750) {
@@ -381,6 +461,9 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         const fps = Math.round((fpsFrames * 1000) / dt);
         const frameMs = dt / fpsFrames;
         const mpix = ((stage.lastW * stage.lastH * fpsFrames) / (dt * 1000)).toFixed(0);
+        const gpuTag = (stage.lastBackend !== 'cpu' && stage.gpuMsCnt > 0)
+          ? ` (GPU ${(stage.gpuMsSum / stage.gpuMsCnt).toFixed(2)} ms)`
+          : '';
         const dimTag = (stage.lastW === 3840) ? '3840x2160 (4K UHD)'
                      : (stage.lastW === 1920) ? '1920x1080 (1080p)'
                      : (stage.lastW === 1280) ? '1280x720 (720p)'
@@ -390,9 +473,10 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
           : stage.lastBackend === 'gpu'
           ? 'GPU WebGL2 (.athbin -> VS+FS GLSL ES 3.00)'
           : 'CPU Wasm SIMD128 (fb_blit)';
-        if (fpsEl) fpsEl.textContent = `${fps} FPS · ${frameMs.toFixed(1)} ms/frame · ${mpix} MPix/s · ${dimTag} · ${modeTag}`;
+        if (fpsEl) fpsEl.textContent = `${fps} FPS · ${frameMs.toFixed(1)} ms/frame${gpuTag} · ${mpix} MPix/s · ${dimTag} · ${modeTag}`;
         fpsFrames = 0;
-        sumMs = 0;
+        stage.gpuMsSum = 0;
+        stage.gpuMsCnt = 0;
         lastFpsT = now;
       }
       rafId = requestAnimationFrame(step);
@@ -409,6 +493,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
 
   function render(preserveSearchFocus = false) {
     const prevSel = preserveSearchFocus ? (document.getElementById('wath-search')?.selectionStart ?? state.query.length) : -1;
+    stopAnim();
     const res = app.invoke(['render', state.route, state.cat, state.query, state.demo, state.theme, metaLine]);
     root.innerHTML = res.out;
 
@@ -442,19 +527,22 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const demo = ev.target.closest('[data-wath-demo]');
     if (demo) {
       state.demo = demo.getAttribute('data-wath-demo');
-      render(false);
+      syncCanvasPills();
+      resetFpsWindow();
       return;
     }
     const resBtn = ev.target.closest('[data-wath-res]');
     if (resBtn) {
       state.res = resBtn.getAttribute('data-wath-res');
       syncCanvasPills();
+      resetFpsWindow();
       return;
     }
     const bkBtn = ev.target.closest('[data-wath-backend]');
     if (bkBtn) {
       state.backend = bkBtn.getAttribute('data-wath-backend');
       syncCanvasPills();
+      resetFpsWindow();
       return;
     }
     const th = ev.target.closest('[data-wath-theme]');
