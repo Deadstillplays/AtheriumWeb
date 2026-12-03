@@ -200,17 +200,20 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const fpsEl = document.getElementById('wath-fps');
     lastFpsT = performance.now();
     fpsFrames = 0;
+    let sumMs = 0;
     const step = () => {
       if (!document.getElementById('wath-canvas')) { stopAnim(); return; }
       const t0 = performance.now();
       app.invoke(['frame', state.demo, String(frameTick++)], ctx);
-      const dt = performance.now() - t0;
+      sumMs += performance.now() - t0;
       fpsFrames++;
       const now = performance.now();
       if (now - lastFpsT >= 400) {
         const fps = Math.round((fpsFrames * 1000) / (now - lastFpsT));
-        if (fpsEl) fpsEl.textContent = `${fps} FPS · ${dt.toFixed(1)} ms/frame · 320x180 RGBA via fb_blit`;
+        const avgMs = sumMs / fpsFrames;
+        if (fpsEl) fpsEl.textContent = `${fps} FPS · ${avgMs.toFixed(1)} ms/frame · 320x180 RGBA via fb_blit`;
         fpsFrames = 0;
+        sumMs = 0;
         lastFpsT = now;
       }
       rafId = requestAnimationFrame(step);
