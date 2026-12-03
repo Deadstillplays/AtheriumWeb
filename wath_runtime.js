@@ -87,9 +87,11 @@ export async function loadWath(url) {
           if (!curCanvasCtx) return -1n;
           const ptr = Number(r1) >>> 0, w = Number(r2) | 0, h = Number(r3) | 0;
           if (w <= 0 || h <= 0) return -1n;
-          if (!curImageData || curImageData.width !== w || curImageData.height !== h) {
+          if (curCanvasCtx.canvas.width !== w || curCanvasCtx.canvas.height !== h) {
             curCanvasCtx.canvas.width = w;
             curCanvasCtx.canvas.height = h;
+          }
+          if (!curImageData || curImageData.width !== w || curImageData.height !== h) {
             curImageData = curCanvasCtx.createImageData(w, h);
           }
           curImageData.data.set(u8.subarray(ptr, ptr + w * h * 4));
@@ -177,6 +179,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     cat: 'all',
     query: '',
     demo: '0',
+    res: '1',
     theme: (() => { try { return localStorage.getItem('ath_theme') || 'auto'; } catch (_) { return 'auto'; } })(),
     hashInput: 'Atherium v0.26.0',
   };
@@ -192,10 +195,17 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
   }
 
+  function syncResPills() {
+    root.querySelectorAll('[data-wath-res]').forEach((b) => {
+      b.classList.toggle('active', b.getAttribute('data-wath-res') === state.res);
+    });
+  }
+
   function startCanvasIfPresent() {
     stopAnim();
     const cv = document.getElementById('wath-canvas');
     if (!cv) return;
+    syncResPills();
     const ctx = cv.getContext('2d');
     const fpsEl = document.getElementById('wath-fps');
     lastFpsT = performance.now();
@@ -204,14 +214,15 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const step = () => {
       if (!document.getElementById('wath-canvas')) { stopAnim(); return; }
       const t0 = performance.now();
-      app.invoke(['frame', state.demo, String(frameTick++)], ctx);
+      app.invoke(['frame', state.demo, String(frameTick++), state.res], ctx);
       sumMs += performance.now() - t0;
       fpsFrames++;
       const now = performance.now();
       if (now - lastFpsT >= 400) {
         const fps = Math.round((fpsFrames * 1000) / (now - lastFpsT));
         const avgMs = sumMs / fpsFrames;
-        if (fpsEl) fpsEl.textContent = `${fps} FPS · ${avgMs.toFixed(1)} ms/frame · 320x180 RGBA via fb_blit`;
+        const dim = state.res === '2' ? '640x360 HD' : (state.res === '1' ? '480x270' : '320x180');
+        if (fpsEl) fpsEl.textContent = `${fps} FPS · ${avgMs.toFixed(1)} ms/frame · ${dim} RGBA via fb_blit (Wasm SIMD128)`;
         fpsFrames = 0;
         sumMs = 0;
         lastFpsT = now;
@@ -264,6 +275,12 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     if (demo) {
       state.demo = demo.getAttribute('data-wath-demo');
       render(false);
+      return;
+    }
+    const resBtn = ev.target.closest('[data-wath-res]');
+    if (resBtn) {
+      state.res = resBtn.getAttribute('data-wath-res');
+      syncResPills();
       return;
     }
     const th = ev.target.closest('[data-wath-theme]');

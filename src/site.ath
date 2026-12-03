@@ -228,22 +228,26 @@ fn render_wath_live(demo_id: int, meta_p: int, meta_l: int) {
     print(" ms</span></div>\n");
     print("  </div>\n");
 
-    // Interactive 60 FPS framebuffer shader selector
-    print("  <h3 class=\"subhead\" style=\"margin-top:22px;\">&gt;1. Live Pure-Atherium Framebuffer Canvas (SYSCALL 0x7D fb_blit)</h3>\n");
+    // Interactive 60 FPS 128-bit SIMD framebuffer shader selector
+    print("  <h3 class=\"subhead\" style=\"margin-top:22px;\">&gt;1. Live Pure-Atherium 128-bit SIMD Framebuffer Canvas (SYSCALL 0x7D fb_blit)</h3>\n");
     print("  <div class=\"cat-pills\">\n");
     print("    <button type=\"button\" class=\"cat-pill");
     if (demo_id == 0) { print(" active"); }
-    print("\" data-wath-demo=\"0\">Plasma Wave (sin/cos)</button>\n");
+    print("\" data-wath-demo=\"0\">Plasma Wave (SIMD f32x4)</button>\n");
     print("    <button type=\"button\" class=\"cat-pill");
     if (demo_id == 1) { print(" active"); }
-    print("\" data-wath-demo=\"1\">Mandelbrot Fractal (f64)</button>\n");
+    print("\" data-wath-demo=\"1\">Mandelbrot Fractal (ILP-4 f64)</button>\n");
     print("    <button type=\"button\" class=\"cat-pill");
     if (demo_id == 2) { print(" active"); }
     print("\" data-wath-demo=\"2\">Procedural Terrain Noise (int)</button>\n");
+    print("    <span style=\"width:12px;display:inline-block;\"></span>\n");
+    print("    <button type=\"button\" class=\"cat-pill\" data-wath-res=\"0\">320x180</button>\n");
+    print("    <button type=\"button\" class=\"cat-pill active\" data-wath-res=\"1\">480x270</button>\n");
+    print("    <button type=\"button\" class=\"cat-pill\" data-wath-res=\"2\">640x360 HD</button>\n");
     print("  </div>\n");
     print("  <div class=\"canvas-stage\">\n");
-    print("    <canvas id=\"wath-canvas\" width=\"320\" height=\"180\"></canvas>\n");
-    print("    <div id=\"wath-fps\" class=\"fps-bar\">Starting WebAtherium pixel loop...</div>\n");
+    print("    <canvas id=\"wath-canvas\" width=\"480\" height=\"270\"></canvas>\n");
+    print("    <div id=\"wath-fps\" class=\"fps-bar\">Starting WebAtherium SIMD128 pixel loop...</div>\n");
     print("  </div>\n");
 
     // Live interactive compute tools
@@ -350,7 +354,8 @@ fn main() {
     if (_str_eq_raw(cmd_p, cmd_l, "frame")) {
         let dl: int = (argc > 1) ? arg_get(1, demo_p, 30) : 0;
         let tl: int = (argc > 2) ? arg_get(2, theme_p, 30) : 0;
-        render_wath_frame(_parse_int_raw(demo_p, dl, 0), _parse_int_raw(theme_p, tl, 0));
+        let rl: int = (argc > 3) ? arg_get(3, cat_p, 30) : 0;
+        render_wath_frame(_parse_int_raw(demo_p, dl, 0), _parse_int_raw(theme_p, tl, 0), _parse_int_raw(cat_p, rl, 1));
         return;
     }
     if (_str_eq_raw(cmd_p, cmd_l, "sieve")) {

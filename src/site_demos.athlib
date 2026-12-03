@@ -1,5 +1,5 @@
-// site_demos.athlib — Pure-Atherium Live WebAtherium (.wath) Shaders & Compute Demos
-// Executes 100% inside compiled WebAssembly 1.0 (.wath) linear memory!
+// site_demos.athlib — Pure-Atherium Live WebAtherium (.wath) 128-bit SIMD Shaders & Compute Demos
+// Executes 100% inside compiled WebAssembly SIMD128 (.wath) linear memory!
 
 fn _clamp255(v: int) -> int {
     if (v < 0) { return 0; }
@@ -17,111 +17,240 @@ fn _hash2d(ix: int, iy: int) -> int {
     return (h ^ (h >>> 16)) & 255;
 }
 
-// Live 320x180 RGBA framebuffer rendered directly in pure Atherium and blitted via fb_blit (SYSCALL 0x7D)
-fn render_wath_frame(demo_id: int, tick: int) {
-    let w: int = 320;
-    let h: int = 180;
-    let fb: int = heap_base() + 131072; // 230,400 bytes inside 4 MiB linear RAM
+// Demo 0: 4-wide 128-bit SIMD (f32x4) Plasma Interference Wave
+fn _render_plasma_simd(fb: int, w: int, h: int, tick: int) {
+    let v_inv2pi: f32[4]; let v_2pi: f32[4]; let v_pi: f32[4]; let v_magic: f32[4];
+    let v_abs: f32[4];    let v_sgn: f32[4];
+    let v_s1: f32[4];     let v_s2: f32[4];  let v_s3: f32[4]; let v_s4: f32[4];
+    let v_07: f32[4];     let v_t: f32[4];   let v_t05: f32[4];
+    let v_third: f32[4];  let v_one: f32[4]; let v_half: f32[4];
+    let v_85: f32[4];     let v_14: f32[4];  let v_135: f32[4]; let v_24: f32[4];
+    let v_210: f32[4];    let v_44: f32[4];
+    let v_fx0: f32[4];    let v_fx4: f32[4]; let v_fx: f32[4];
+    let v_fy: f32[4];     let v_v2: f32[4];
+    let x1: f32[4]; let t: f32[4]; let k: f32[4]; let r: f32[4]; let rabs: f32[4]; let sgn: f32[4];
+    let u: f32[4];  let u2: f32[4]; let u3: f32[4]; let v1: f32[4]; let v3: f32[4];
+    let vn: f32[4]; let vn2: f32[4]; let vr: f32[4]; let vg: f32[4]; let vb: f32[4];
 
+    let sx: float = 10.24 / w;
+    let sy: float = 8.1 / h;
+    let tf: float = tick * 0.06;
+
+    v4f_splat(v_inv2pi, 0.15915494309189535);
+    v4f_splat(v_2pi,    6.283185307179586);
+    v4f_splat(v_pi,     3.141592653589793);
+    v4f_splat(v_magic,  12582912.0);
+    v4i_splat(v_abs,    0x7FFFFFFF);
+    v4i_splat(v_sgn,    0x80000000);
+    v4f_splat(v_s1,    -0.1666665668);
+    v4f_splat(v_s2,     0.0083330251);
+    v4f_splat(v_s3,    -0.0001980741);
+    v4f_splat(v_s4,     0.0000026019);
+    v4f_splat(v_07,     0.7);
+    v4f_splat(v_t,      tf);
+    v4f_splat(v_t05,    tf * 0.5);
+    v4f_splat(v_third,  0.3333333);
+    v4f_splat(v_one,    1.0);
+    v4f_splat(v_half,   0.5);
+    v4f_splat(v_85,     85.0);  v4f_splat(v_14,  14.0);
+    v4f_splat(v_135,   135.0);  v4f_splat(v_24,  24.0);
+    v4f_splat(v_210,   210.0);  v4f_splat(v_44,  44.0);
+
+    store_f32(v_fx0 + 0,  0.0);
+    store_f32(v_fx0 + 4,  sx);
+    store_f32(v_fx0 + 8,  sx * 2.0);
+    store_f32(v_fx0 + 12, sx * 3.0);
+    v4f_splat(v_fx4, sx * 4.0);
+
+    for (let y: int = 0; y < h; y += 1) {
+        let fy: float = y * sy;
+        v4f_splat(v_fy, fy);
+        v4f_splat(v_v2, cos(fy - tf * 0.8));
+        v128_copy(v_fx, v_fx0);
+        let row: int = fb + y * w * 4;
+        for (let x: int = 0; x < w; x += 4) {
+            // v1 = sin_v4f(v_fx + v_t)
+            v4f_add(x1, v_fx, v_t);
+            v4f_mul(t, x1, v_inv2pi); v4f_add(k, t, v_magic); v4f_sub(k, k, v_magic);
+            v4f_mul(r, k, v_2pi); v4f_sub(r, x1, r);
+            v128_and(sgn, r, v_sgn); v128_and(rabs, r, v_abs);
+            v4f_sub(t, v_pi, rabs); v4f_min(u, rabs, t);
+            v4f_mul(u2, u, u); v4f_mul(u3, u, u2);
+            v4f_mul(v1, u2, v_s4); v4f_add(v1, v1, v_s3);
+            v4f_mul(v1, v1, u2);   v4f_add(v1, v1, v_s2);
+            v4f_mul(v1, v1, u2);   v4f_add(v1, v1, v_s1);
+            v4f_mul(v1, v1, u3);   v4f_add(v1, v1, u);
+            v128_xor(v1, v1, sgn);
+
+            // v3 = sin_v4f((v_fx + v_fy) * 0.7 + v_t05)
+            v4f_add(x1, v_fx, v_fy); v4f_mul(x1, x1, v_07); v4f_add(x1, x1, v_t05);
+            v4f_mul(t, x1, v_inv2pi); v4f_add(k, t, v_magic); v4f_sub(k, k, v_magic);
+            v4f_mul(r, k, v_2pi); v4f_sub(r, x1, r);
+            v128_and(sgn, r, v_sgn); v128_and(rabs, r, v_abs);
+            v4f_sub(t, v_pi, rabs); v4f_min(u, rabs, t);
+            v4f_mul(u2, u, u); v4f_mul(u3, u, u2);
+            v4f_mul(v3, u2, v_s4); v4f_add(v3, v3, v_s3);
+            v4f_mul(v3, v3, u2);   v4f_add(v3, v3, v_s2);
+            v4f_mul(v3, v3, u2);   v4f_add(v3, v3, v_s1);
+            v4f_mul(v3, v3, u3);   v4f_add(v3, v3, u);
+            v128_xor(v3, v3, sgn);
+
+            // n = ((v1 + v2 + v3) * 0.3333333 + 1.0) * 0.5
+            v4f_add(vn, v1, v_v2); v4f_add(vn, vn, v3);
+            v4f_mul(vn, vn, v_third); v4f_add(vn, vn, v_one); v4f_mul(vn, vn, v_half);
+            v4f_mul(vn2, vn, vn);
+            v4f_mul(vr, vn2, v_85); v4f_add(vr, vr, v_14);
+            v4f_mul(vg, vn, v_135); v4f_add(vg, vg, v_24);
+            v4f_mul(vb, vn, v_210); v4f_add(vb, vb, v_44);
+
+            let px: int = row + x * 4;
+            let r0: int = to_int(load_f32(vr + 0));  let g0: int = to_int(load_f32(vg + 0));  let b0: int = to_int(load_f32(vb + 0));
+            let r1: int = to_int(load_f32(vr + 4));  let g1: int = to_int(load_f32(vg + 4));  let b1: int = to_int(load_f32(vb + 4));
+            let r2: int = to_int(load_f32(vr + 8));  let g2: int = to_int(load_f32(vg + 8));  let b2: int = to_int(load_f32(vb + 8));
+            let r3: int = to_int(load_f32(vr + 12)); let g3: int = to_int(load_f32(vg + 12)); let b3: int = to_int(load_f32(vb + 12));
+            store32(px + 0,  (r0 & 255) | ((g0 & 255) << 8) | ((b0 & 255) << 16) | (255 << 24));
+            store32(px + 4,  (r1 & 255) | ((g1 & 255) << 8) | ((b1 & 255) << 16) | (255 << 24));
+            store32(px + 8,  (r2 & 255) | ((g2 & 255) << 8) | ((b2 & 255) << 16) | (255 << 24));
+            store32(px + 12, (r3 & 255) | ((g3 & 255) << 8) | ((b3 & 255) << 16) | (255 << 24));
+            v4f_add(v_fx, v_fx, v_fx4);
+        }
+    }
+}
+
+// Demo 1: 4-wide Zero-Spill Register-Interleaved (ILP-4) IEEE-754 f64 Mandelbrot Fractal Zoom
+fn _render_mandelbrot_ilp4(fb: int, w: int, h: int, tick: int) {
+    let pal: int[37];
+    for (let k: int = 0; k < 36; k += 1) {
+        let r: int = 16 + ((k * 7) & 127);
+        let g: int = 38 + ((k * 11) & 191);
+        let b: int = 92 + ((k * 17) & 159);
+        pal[k] = (r & 255) | ((g & 255) << 8) | ((b & 255) << 16) | (255 << 24);
+    }
+    let black: int = (11 & 255) | ((11 & 255) << 8) | ((16 & 255) << 16) | (255 << 24);
+    pal[36] = black;
+
+    let phase: float = (tick % 180) * 0.0349;
+    let zoom: float = 1.35 + (1.0 - cos(phase)) * 2.4;
+    let inv_z: float = 1.0 / zoom;
+    let half_w: float = w * 0.5;
+    let half_h: float = h * 0.5;
+    let scale: float = (1.15 * inv_z) / half_h;
+    let cr_base: float = -0.74364388703 - half_w * scale;
+    let dx4: float = scale * 4.0;
+
+    for (let y: int = 0; y < h; y += 1) {
+        let ci: float = 0.13182590421 + (y - half_h) * scale;
+        let cr0: float = cr_base;
+        let row: int = fb + y * w * 4;
+        for (let x: int = 0; x < w; x += 4) {
+            let cr1: float = cr0 + scale;
+            let cr2: float = cr1 + scale;
+            let cr3: float = cr2 + scale;
+            let zr0: float = 0.0; let zi0: float = 0.0;
+            let zr1: float = 0.0; let zi1: float = 0.0;
+            let zr2: float = 0.0; let zi2: float = 0.0;
+            let zr3: float = 0.0; let zi3: float = 0.0;
+            let it: int = 0;
+            let it0: int = 0; let it1: int = 0; let it2: int = 0; let it3: int = 0;
+            while (it < 36) {
+                let a: float = zr0 * zr0; let b: float = zi0 * zi0;
+                if (a + b > 4.0) { it0 = it; it1 = it; it2 = it; it3 = it; break; }
+                zi0 = (zr0 + zr0) * zi0 + ci; zr0 = a - b + cr0;
+
+                a = zr1 * zr1; b = zi1 * zi1;
+                if (a + b > 4.0) { it0 = it + 1; it1 = it; it2 = it; it3 = it; break; }
+                zi1 = (zr1 + zr1) * zi1 + ci; zr1 = a - b + cr1;
+
+                a = zr2 * zr2; b = zi2 * zi2;
+                if (a + b > 4.0) { it0 = it + 1; it1 = it + 1; it2 = it; it3 = it; break; }
+                zi2 = (zr2 + zr2) * zi2 + ci; zr2 = a - b + cr2;
+
+                a = zr3 * zr3; b = zi3 * zi3;
+                if (a + b > 4.0) { it0 = it + 1; it1 = it + 1; it2 = it + 1; it3 = it; break; }
+                zi3 = (zr3 + zr3) * zi3 + ci; zr3 = a - b + cr3;
+
+                it += 1;
+            }
+            let px: int = row + x * 4;
+            if (it == 36) {
+                store32(px + 0,  black);
+                store32(px + 4,  black);
+                store32(px + 8,  black);
+                store32(px + 12, black);
+            } else {
+                while (it0 < 36) { let a: float = zr0 * zr0; let b: float = zi0 * zi0; if (a + b > 4.0) { break; } zi0 = (zr0 + zr0) * zi0 + ci; zr0 = a - b + cr0; it0 += 1; }
+                while (it1 < 36) { let a: float = zr1 * zr1; let b: float = zi1 * zi1; if (a + b > 4.0) { break; } zi1 = (zr1 + zr1) * zi1 + ci; zr1 = a - b + cr1; it1 += 1; }
+                while (it2 < 36) { let a: float = zr2 * zr2; let b: float = zi2 * zi2; if (a + b > 4.0) { break; } zi2 = (zr2 + zr2) * zi2 + ci; zr2 = a - b + cr2; it2 += 1; }
+                while (it3 < 36) { let a: float = zr3 * zr3; let b: float = zi3 * zi3; if (a + b > 4.0) { break; } zi3 = (zr3 + zr3) * zi3 + ci; zr3 = a - b + cr3; it3 += 1; }
+                store32(px + 0,  pal[it0]);
+                store32(px + 4,  pal[it1]);
+                store32(px + 8,  pal[it2]);
+                store32(px + 12, pal[it3]);
+            }
+            cr0 = cr0 + dx4;
+        }
+    }
+}
+
+// Demo 2: Procedural 2D Value Noise Terrain Heightfield (pure integer fixed-point)
+fn _render_terrain(fb: int, w: int, h: int, tick: int) {
+    let scroll_x: int = tick * 2;
+    let scroll_y: int = tick;
+    let sh1: int = (w > 320) ? 5 : 4;
+    let m1: int  = (1 << sh1) - 1;
+    let sh2: int = (w > 320) ? 3 : 2;
+    for (let y: int = 0; y < h; y += 1) {
+        let wy: int = y + scroll_y;
+        let gy: int = wy >> sh1;
+        let fy: int = wy & m1;
+        let row: int = fb + y * w * 4;
+        for (let x: int = 0; x < w; x += 1) {
+            let wx: int = x + scroll_x;
+            let gx: int = wx >> sh1;
+            let fx: int = wx & m1;
+            let a: int = _hash2d(gx, gy);
+            let b: int = _hash2d(gx + 1, gy);
+            let c: int = _hash2d(gx, gy + 1);
+            let d: int = _hash2d(gx + 1, gy + 1);
+            let top: int = a + (((b - a) * fx) >> sh1);
+            let bot: int = c + (((d - c) * fx) >> sh1);
+            let n1: int = top + (((bot - top) * fy) >> sh1);
+            let n2: int = _hash2d(wx >> sh2, wy >> sh2) >> 2;
+            let elev: int = (n1 * 3 + n2) >> 2;
+            let r: int = 12;
+            let g: int = 20;
+            let bl: int = 38;
+            if (elev < 95) {
+                r = 12 + (elev >> 3);
+                g = 34 + (elev >> 1);
+                bl = 88 + elev;
+            } else if (elev < 155) {
+                let k: int = elev - 95;
+                r = 22 + (k >> 1);
+                g = 90 + k;
+                bl = 68 + (k >> 2);
+            } else {
+                let k: int = elev - 155;
+                r = 120 + k;
+                g = 128 + k;
+                bl = 148 + k;
+            }
+            store32(row + x * 4, _pack_rgba(r, g, bl));
+        }
+    }
+}
+
+// Live RGBA framebuffer rendered directly in pure Atherium SIMD128 and blitted via fb_blit (SYSCALL 0x7D)
+fn render_wath_frame(demo_id: int, tick: int, res_mode: int) {
+    let w: int = (res_mode == 2) ? 640 : ((res_mode == 1) ? 480 : 320);
+    let h: int = (res_mode == 2) ? 360 : ((res_mode == 1) ? 270 : 180);
+    let fb: int = heap_base() + 1572864; // 1.5 MiB offset -> fits 640x360x4 (921 KB) inside 4 MiB RAM
     if (demo_id == 0) {
-        // Demo 0: Atherium Plasma Interference Wave (using native sin/cos)
-        let t: float = tick * 0.06;
-        for (let y: int = 0; y < h; y += 1) {
-            let fy: float = y * 0.045;
-            let row: int = fb + y * w * 4;
-            for (let x: int = 0; x < w; x += 1) {
-                let fx: float = x * 0.032;
-                let v1: float = sin(fx + t);
-                let v2: float = cos(fy - t * 0.8);
-                let v3: float = sin((fx + fy) * 0.7 + t * 0.5);
-                let v: float = (v1 + v2 + v3) * 0.333333; // [-1, 1]
-                let n: float = (v + 1.0) * 0.5;
-                let r: int = 14 + (n * n * 85.0);
-                let g: int = 24 + (n * 135.0);
-                let b: int = 44 + (n * 210.0);
-                store32(row + x * 4, _pack_rgba(r, g, b));
-            }
-        }
+        _render_plasma_simd(fb, w, h, tick);
     } else if (demo_id == 1) {
-        // Demo 1: Animated Mandelbrot Fractal Zoom in pure Atherium IEEE-754 float64
-        let phase: float = (tick % 180) * 0.0349;
-        let zoom: float = 1.35 + (1.0 - cos(phase)) * 2.4;
-        let inv_z: float = 1.0 / zoom;
-        let cx0: float = -0.74364388703;
-        let cy0: float = 0.13182590421;
-        for (let y: int = 0; y < h; y += 1) {
-            let ci: float = cy0 + ((y - 90.0) / 90.0) * 1.15 * inv_z;
-            let row: int = fb + y * w * 4;
-            for (let x: int = 0; x < w; x += 1) {
-                let cr: float = cx0 + ((x - 160.0) / 90.0) * 1.15 * inv_z;
-                let zr: float = 0.0;
-                let zi: float = 0.0;
-                let it: int = 0;
-                while (it < 36) {
-                    let zr2: float = zr * zr;
-                    let zi2: float = zi * zi;
-                    if (zr2 + zi2 > 4.0) { break; }
-                    zi = 2.0 * zr * zi + ci;
-                    zr = zr2 - zi2 + cr;
-                    it += 1;
-                }
-                if (it == 36) {
-                    store32(row + x * 4, _pack_rgba(11, 11, 16));
-                } else {
-                    let r: int = 16 + ((it * 7) & 127);
-                    let g: int = 38 + ((it * 11) & 191);
-                    let b: int = 92 + ((it * 17) & 159);
-                    store32(row + x * 4, _pack_rgba(r, g, b));
-                }
-            }
-        }
+        _render_mandelbrot_ilp4(fb, w, h, tick);
     } else {
-        // Demo 2: Procedural 2D Value Noise Terrain Heightfield (pure integer fixed-point)
-        let scroll_x: int = tick * 2;
-        let scroll_y: int = tick;
-        for (let y: int = 0; y < h; y += 1) {
-            let wy: int = y + scroll_y;
-            let gy: int = wy >> 4;
-            let fy: int = wy & 15;
-            let row: int = fb + y * w * 4;
-            for (let x: int = 0; x < w; x += 1) {
-                let wx: int = x + scroll_x;
-                let gx: int = wx >> 4;
-                let fx: int = wx & 15;
-                let a: int = _hash2d(gx, gy);
-                let b: int = _hash2d(gx + 1, gy);
-                let c: int = _hash2d(gx, gy + 1);
-                let d: int = _hash2d(gx + 1, gy + 1);
-                let top: int = a + (((b - a) * fx) >> 4);
-                let bot: int = c + (((d - c) * fx) >> 4);
-                let n1: int = top + (((bot - top) * fy) >> 4);
-                // Second octave
-                let n2: int = _hash2d(wx >> 2, wy >> 2) >> 2;
-                let elev: int = (n1 * 3 + n2) >> 2;
-                let r: int = 12;
-                let g: int = 20;
-                let bl: int = 38;
-                if (elev < 95) {
-                    // Deep ocean -> azure
-                    r = 12 + (elev >> 3);
-                    g = 34 + (elev >> 1);
-                    bl = 88 + elev;
-                } else if (elev < 155) {
-                    // Matte emerald highlands
-                    let k: int = elev - 95;
-                    r = 22 + (k >> 1);
-                    g = 90 + k;
-                    bl = 68 + (k >> 2);
-                } else {
-                    // Obsidian-silver peaks
-                    let k: int = elev - 155;
-                    r = 120 + k;
-                    g = 128 + k;
-                    bl = 148 + k;
-                }
-                store32(row + x * 4, _pack_rgba(r, g, bl));
-            }
-        }
+        _render_terrain(fb, w, h, tick);
     }
     fb_blit(0, fb, w, h);
 }
