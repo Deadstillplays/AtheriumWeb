@@ -63,9 +63,18 @@ export function parseWath(buffer) {
   return { meta, athbin: sections[1], wasm: sections[2], gpuShaders };
 }
 
-function compileGpuProgram(gl, fragSrc) {
+function compileGpuProgram(gl, rawSrc) {
+  let vsSrc = FULLSCREEN_VS;
+  let fsSrc = rawSrc;
+  if (rawSrc.startsWith('//WATH_VS\n')) {
+    const idx = rawSrc.indexOf('\n//WATH_FS\n');
+    if (idx > 0) {
+      vsSrc = rawSrc.slice(10, idx);
+      fsSrc = rawSrc.slice(idx + 11);
+    }
+  }
   const vs = gl.createShader(gl.VERTEX_SHADER);
-  gl.shaderSource(vs, FULLSCREEN_VS);
+  gl.shaderSource(vs, vsSrc);
   gl.compileShader(vs);
   if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) {
     console.warn('WATH GPU VS error:', gl.getShaderInfoLog(vs));
@@ -73,7 +82,7 @@ function compileGpuProgram(gl, fragSrc) {
     return null;
   }
   const fs = gl.createShader(gl.FRAGMENT_SHADER);
-  gl.shaderSource(fs, fragSrc);
+  gl.shaderSource(fs, fsSrc);
   gl.compileShader(fs);
   if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) {
     console.warn('WATH GPU FS error:', gl.getShaderInfoLog(fs));
@@ -97,6 +106,8 @@ function compileGpuProgram(gl, fragSrc) {
     uW: gl.getUniformLocation(prog, 'u_w'),
     uH: gl.getUniformLocation(prog, 'u_h'),
     uArg0: gl.getUniformLocation(prog, 'u_arg0'),
+    lastW: -1,
+    lastH: -1,
   };
 }
 
@@ -161,14 +172,17 @@ export async function loadWath(url) {
           if (curStage.cvGl.width !== w || curStage.cvGl.height !== h) {
             curStage.cvGl.width = w;
             curStage.cvGl.height = h;
+            gl.viewport(0, 0, w, h);
           }
           if (curStage.cvGl.style.display !== 'block') curStage.cvGl.style.display = 'block';
           if (curStage.cv2d && curStage.cv2d.style.display !== 'none') curStage.cv2d.style.display = 'none';
-          gl.viewport(0, 0, w, h);
-          gl.useProgram(entry.prog);
-          gl.uniform1i(entry.uW, w);
-          gl.uniform1i(entry.uH, h);
-          gl.uniform1i(entry.uArg0, arg0);
+          if (curStage.curProg !== entry.prog) {
+            gl.useProgram(entry.prog);
+            curStage.curProg = entry.prog;
+          }
+          if (entry.lastW !== w) { if (entry.uW) gl.uniform1i(entry.uW, w); entry.lastW = w; }
+          if (entry.lastH !== h) { if (entry.uH) gl.uniform1i(entry.uH, h); entry.lastH = h; }
+          if (entry.uArg0) gl.uniform1i(entry.uArg0, arg0);
           gl.drawArrays(gl.TRIANGLES, 0, 3);
           curStage.lastBackend = 'gpu';
           curStage.lastW = w;
@@ -310,33 +324,49 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     if (!cv2d && !cvGl) return;
     syncCanvasPills();
 
-    const ctx2d = cv2d ? cv2d.getContext('2d') : null;
-    const gl = cvGl ? cvGl.getContext('webgl2', { antialias: false, depth: false, stencil: false, powerPreference: 'high-performance' }) : null;
-    const stage = { ctx2d, cv2d, gl, cvGl, glPrograms: new Map(), lastBackend: 'gpu', lastW: 0, lastH: 0 };
+    const ctx2d = cv2d ? cv2d.getContext('2d', { alpha: false }) : null;
+    const gl = cvGl ? cvGl.getContext('webgl2', {
+      alpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      preserveDrawingBuffer: false,
+      desynchronized: true,
+      powerPreference: 'high-performance',
+    }) : null;
+    if (gl) gl.viewport(0, 0, cvGl.width, cvGl.height);
+    const stage = { ctx2d, cv2d, gl, cvGl, glPrograms: new Map(), curProg: null, lastBackend: 'gpu', lastW: 0, lastH: 0 };
 
     const fpsEl = document.getElementById('wath-fps');
     lastFpsT = performance.now();
     fpsFrames = 0;
     let sumMs = 0;
+    const frameArgs = ['frame', state.demo, '0', state.res, state.backend];
 
     const step = () => {
       if (!document.getElementById('wath-canvas') && !document.getElementById('wath-gl-canvas')) { stopAnim(); return; }
       const t0 = performance.now();
-      app.invoke(['frame', state.demo, String(frameTick++), state.res, state.backend], stage);
+      frameArgs[1] = state.demo;
+      frameArgs[2] = String(frameTick++);
+      frameArgs[3] = state.res;
+      frameArgs[4] = state.backend;
+      app.invoke(frameArgs, stage);
       sumMs += performance.now() - t0;
       fpsFrames++;
       const now = performance.now();
       if (now - lastFpsT >= 400) {
-        const fps = Math.round((fpsFrames * 1000) / (now - lastFpsT));
+        const dt = now - lastFpsT;
+        const fps = Math.round((fpsFrames * 1000) / dt);
         const avgMs = sumMs / fpsFrames;
+        const mpix = ((stage.lastW * stage.lastH * fpsFrames) / (dt * 1000)).toFixed(0);
         const dimTag = (stage.lastW === 3840) ? '3840x2160 (4K UHD)'
                      : (stage.lastW === 1920) ? '1920x1080 (1080p)'
                      : (stage.lastW === 1280) ? '1280x720 (720p)'
                      : `${stage.lastW}x${stage.lastH}`;
         const modeTag = stage.lastBackend === 'gpu'
-          ? 'GPU WebGL2 (.athbin -> GLSL ES 3.00)'
+          ? 'GPU WebGL2 (.athbin -> VS+FS GLSL ES 3.00)'
           : 'CPU Wasm SIMD128 (fb_blit)';
-        if (fpsEl) fpsEl.textContent = `${fps} FPS · ${avgMs.toFixed(1)} ms/frame · ${dimTag} · ${modeTag}`;
+        if (fpsEl) fpsEl.textContent = `${fps} FPS · ${mpix} MPix/s · ${avgMs.toFixed(1)} ms/call · ${dimTag} · ${modeTag}`;
         fpsFrames = 0;
         sumMs = 0;
         lastFpsT = now;

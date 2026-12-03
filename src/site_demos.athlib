@@ -25,8 +25,10 @@ fn _hash2d(ix: int, iy: int) -> int {
 
 // GPU Shader 0: Smooth Interference Plasma Wave (native 1080p / 4K UHD)
 fn shade_plasma(x: int, y: int, w: int, h: int, tick: int) -> int {
-    let fx: float = (x * 10.24) / w;
-    let fy: float = (y * 8.1) / h;
+    let sx: float = 10.24 / w;
+    let sy: float = 8.1 / h;
+    let fx: float = x * sx;
+    let fy: float = y * sy;
     let tf: float = tick * 0.05;
     let v1: float = sin(fx + tf);
     let v2: float = cos(fy - tf * 0.8);
