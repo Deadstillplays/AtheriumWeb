@@ -1,5 +1,7 @@
-// site_demos.athlib — Pure-Atherium Live WebAtherium (.wath) 128-bit SIMD Shaders & Compute Demos
-// Executes 100% inside compiled WebAssembly SIMD128 (.wath) linear memory!
+// site_demos.athlib — Pure-Atherium WebAtherium (.wath) GPU Shaders & 128-bit SIMD Compute Demos
+// GPU shaders (shade_*) are compiled automatically from .athbin bytecode -> GLSL ES 3.00 (WATH_SEC_GPU)
+// for native 1080p & 4K UHD hardware rendering via gpu_dispatch_2d (SYSCALL 0x97), with automatic
+// WebAssembly SIMD128 CPU fallback via fb_blit (SYSCALL 0x7D).
 
 fn _clamp255(v: int) -> int {
     if (v < 0) { return 0; }
@@ -17,7 +19,154 @@ fn _hash2d(ix: int, iy: int) -> int {
     return (h ^ (h >>> 16)) & 255;
 }
 
-// Demo 0: 4-wide 128-bit SIMD (f32x4) Plasma Interference Wave
+// ============================================================================
+// Pure-Atherium 2D GPU Pixel Shaders (.athbin -> GLSL ES 3.00 via WATH_SEC_GPU)
+// ============================================================================
+
+// GPU Shader 0: Smooth Interference Plasma Wave (native 1080p / 4K UHD)
+fn shade_plasma(x: int, y: int, w: int, h: int, tick: int) -> int {
+    let fx: float = (x * 10.24) / w;
+    let fy: float = (y * 8.1) / h;
+    let tf: float = tick * 0.05;
+    let v1: float = sin(fx + tf);
+    let v2: float = cos(fy - tf * 0.8);
+    let v3: float = sin((fx + fy) * 0.7 + tf * 0.5);
+    let dx: float = fx - 5.12;
+    let dy: float = fy - 4.05;
+    let dist: float = sqrt(dx * dx + dy * dy);
+    let v4: float = sin(dist * 1.4 - tf * 0.9);
+    let n: float = ((v1 + v2 + v3 + v4) * 0.25 + 1.0) * 0.5;
+    let n2: float = n * n;
+    let r: int = to_int(14.0 + n2 * 95.0);
+    let g: int = to_int(22.0 + n * 145.0);
+    let b: int = to_int(44.0 + n * 210.0);
+    if (r < 0) { r = 0; }
+    if (r > 255) { r = 255; }
+    if (g < 0) { g = 0; }
+    if (g > 255) { g = 255; }
+    if (b < 0) { b = 0; }
+    if (b > 255) { b = 255; }
+    let p: int = (r & 255) | ((g & 255) << 8);
+    return p | ((b & 255) << 16) | (255 << 24);
+}
+
+// GPU Shader 1: Deep Seahorse Valley Mandelbrot Fractal Zoom (64 iterations, native 1080p / 4K UHD)
+fn shade_mandelbrot(x: int, y: int, w: int, h: int, tick: int) -> int {
+    let phase: float = (tick % 240) * 0.0261799;
+    let zoom: float = 1.35 + (1.0 - cos(phase)) * 3.8;
+    let half_w: float = w * 0.5;
+    let half_h: float = h * 0.5;
+    let scale: float = 1.15 / (zoom * half_h);
+    let cr: float = -0.74364388703 + (x - half_w) * scale;
+    let ci: float =  0.13182590421 + (y - half_h) * scale;
+    let zr: float = 0.0;
+    let zi: float = 0.0;
+    let it: int = 0;
+    while (it < 64) {
+        let a: float = zr * zr;
+        let b: float = zi * zi;
+        if (a + b > 4.0) { break; }
+        zi = (zr + zr) * zi + ci;
+        zr = a - b + cr;
+        it += 1;
+    }
+    if (it == 64) {
+        return 11 | (11 << 8) | (16 << 16) | (255 << 24);
+    }
+    let r: int = 16 + ((it * 7) & 127);
+    let g: int = 38 + ((it * 11) & 191);
+    let b: int = 92 + ((it * 17) & 159);
+    return (r & 255) | ((g & 255) << 8) | ((b & 255) << 16) | (255 << 24);
+}
+
+// GPU Shader 2: Resolution-Independent Multi-Octave Procedural Terrain (native 1080p / 4K UHD)
+fn shade_terrain(x: int, y: int, w: int, h: int, tick: int) -> int {
+    // Normalize coordinates so terrain scale stays crisp across 320x180, 720p, 1080p & 4K
+    let scale_fp: int = (240 << 8) / h;
+    let wx: int = ((x * scale_fp) >> 8) + tick * 2;
+    let wy: int = ((y * scale_fp) >> 8) + tick;
+    let gx: int = wx >> 4;
+    let gy: int = wy >> 4;
+    let fx: int = wx & 15;
+    let fy: int = wy & 15;
+
+    let ha: int = (gx * 374761393) + (gy * 668265263);
+    ha = (ha ^ (ha >>> 13)) * 1274126177;
+    let a: int = (ha ^ (ha >>> 16)) & 255;
+
+    let hb: int = ((gx + 1) * 374761393) + (gy * 668265263);
+    hb = (hb ^ (hb >>> 13)) * 1274126177;
+    let b: int = (hb ^ (hb >>> 16)) & 255;
+
+    let hc: int = (gx * 374761393) + ((gy + 1) * 668265263);
+    hc = (hc ^ (hc >>> 13)) * 1274126177;
+    let c: int = (hc ^ (hc >>> 16)) & 255;
+
+    let hd: int = ((gx + 1) * 374761393) + ((gy + 1) * 668265263);
+    hd = (hd ^ (hd >>> 13)) * 1274126177;
+    let d: int = (hd ^ (hd >>> 16)) & 255;
+
+    let top: int = a + (((b - a) * fx) >> 4);
+    let bot: int = c + (((d - c) * fx) >> 4);
+    let n1: int = top + (((bot - top) * fy) >> 4);
+
+    // Second fine detail octave (interpolated 4x grid)
+    let gx2: int = wx >> 2;
+    let gy2: int = wy >> 2;
+    let fx2: int = wx & 3;
+    let fy2: int = wy & 3;
+
+    let h2a: int = (gx2 * 374761393) + (gy2 * 668265263);
+    h2a = (h2a ^ (h2a >>> 13)) * 1274126177;
+    let a2: int = (h2a ^ (h2a >>> 16)) & 255;
+
+    let h2b: int = ((gx2 + 1) * 374761393) + (gy2 * 668265263);
+    h2b = (h2b ^ (h2b >>> 13)) * 1274126177;
+    let b2: int = (h2b ^ (h2b >>> 16)) & 255;
+
+    let h2c: int = (gx2 * 374761393) + ((gy2 + 1) * 668265263);
+    h2c = (h2c ^ (h2c >>> 13)) * 1274126177;
+    let c2: int = (h2c ^ (h2c >>> 16)) & 255;
+
+    let h2d: int = ((gx2 + 1) * 374761393) + ((gy2 + 1) * 668265263);
+    h2d = (h2d ^ (h2d >>> 13)) * 1274126177;
+    let d2: int = (h2d ^ (h2d >>> 16)) & 255;
+
+    let top2: int = a2 + (((b2 - a2) * fx2) >> 2);
+    let bot2: int = c2 + (((d2 - c2) * fx2) >> 2);
+    let n2: int = top2 + (((bot2 - top2) * fy2) >> 2);
+
+    let elev: int = (n1 * 3 + n2) >> 2;
+    let r: int = 12;
+    let g: int = 20;
+    let bl: int = 38;
+    if (elev < 95) {
+        r = 12 + (elev >> 3);
+        g = 34 + (elev >> 1);
+        bl = 88 + elev;
+    } else if (elev < 155) {
+        let k: int = elev - 95;
+        r = 22 + (k >> 1);
+        g = 90 + k;
+        bl = 68 + (k >> 2);
+    } else {
+        let k: int = elev - 155;
+        r = 120 + k;
+        g = 128 + k;
+        bl = 148 + k;
+    }
+    if (r > 255) { r = 255; }
+    if (g > 255) { g = 255; }
+    if (bl > 255) { bl = 255; }
+    let p: int = (r & 255) | ((g & 255) << 8);
+    return p | ((bl & 255) << 16) | (255 << 24);
+}
+
+// ============================================================================
+// Pure-Atherium CPU WebAssembly SIMD128 & ILP-4 Fallback Renderers
+// ============================================================================
+
+// Demo 0 (CPU): 4-wide 128-bit SIMD (f32x4) Plasma Interference Wave
 fn _render_plasma_simd(fb: int, w: int, h: int, tick: int) {
     let v_inv2pi: f32[4]; let v_2pi: f32[4]; let v_pi: f32[4]; let v_magic: f32[4];
     let v_abs: f32[4];    let v_sgn: f32[4];
@@ -34,7 +183,7 @@ fn _render_plasma_simd(fb: int, w: int, h: int, tick: int) {
 
     let sx: float = 10.24 / w;
     let sy: float = 8.1 / h;
-    let tf: float = tick * 0.06;
+    let tf: float = tick * 0.05;
 
     v4f_splat(v_inv2pi, 0.15915494309189535);
     v4f_splat(v_2pi,    6.283185307179586);
@@ -69,7 +218,6 @@ fn _render_plasma_simd(fb: int, w: int, h: int, tick: int) {
         v128_copy(v_fx, v_fx0);
         let row: int = fb + y * w * 4;
         for (let x: int = 0; x < w; x += 4) {
-            // v1 = sin_v4f(v_fx + v_t)
             v4f_add(x1, v_fx, v_t);
             v4f_mul(t, x1, v_inv2pi); v4f_add(k, t, v_magic); v4f_sub(k, k, v_magic);
             v4f_mul(r, k, v_2pi); v4f_sub(r, x1, r);
@@ -82,7 +230,6 @@ fn _render_plasma_simd(fb: int, w: int, h: int, tick: int) {
             v4f_mul(v1, v1, u3);   v4f_add(v1, v1, u);
             v128_xor(v1, v1, sgn);
 
-            // v3 = sin_v4f((v_fx + v_fy) * 0.7 + v_t05)
             v4f_add(x1, v_fx, v_fy); v4f_mul(x1, x1, v_07); v4f_add(x1, x1, v_t05);
             v4f_mul(t, x1, v_inv2pi); v4f_add(k, t, v_magic); v4f_sub(k, k, v_magic);
             v4f_mul(r, k, v_2pi); v4f_sub(r, x1, r);
@@ -95,7 +242,6 @@ fn _render_plasma_simd(fb: int, w: int, h: int, tick: int) {
             v4f_mul(v3, v3, u3);   v4f_add(v3, v3, u);
             v128_xor(v3, v3, sgn);
 
-            // n = ((v1 + v2 + v3) * 0.3333333 + 1.0) * 0.5
             v4f_add(vn, v1, v_v2); v4f_add(vn, vn, v3);
             v4f_mul(vn, vn, v_third); v4f_add(vn, vn, v_one); v4f_mul(vn, vn, v_half);
             v4f_mul(vn2, vn, vn);
@@ -117,7 +263,7 @@ fn _render_plasma_simd(fb: int, w: int, h: int, tick: int) {
     }
 }
 
-// Demo 1: 4-wide Zero-Spill Register-Interleaved (ILP-4) IEEE-754 f64 Mandelbrot Fractal Zoom
+// Demo 1 (CPU): 4-wide Zero-Spill Register-Interleaved (ILP-4) IEEE-754 f64 Mandelbrot Fractal Zoom
 fn _render_mandelbrot_ilp4(fb: int, w: int, h: int, tick: int) {
     let pal: int[37];
     for (let k: int = 0; k < 36; k += 1) {
@@ -129,8 +275,8 @@ fn _render_mandelbrot_ilp4(fb: int, w: int, h: int, tick: int) {
     let black: int = (11 & 255) | ((11 & 255) << 8) | ((16 & 255) << 16) | (255 << 24);
     pal[36] = black;
 
-    let phase: float = (tick % 180) * 0.0349;
-    let zoom: float = 1.35 + (1.0 - cos(phase)) * 2.4;
+    let phase: float = (tick % 240) * 0.0261799;
+    let zoom: float = 1.35 + (1.0 - cos(phase)) * 3.8;
     let inv_z: float = 1.0 / zoom;
     let half_w: float = w * 0.5;
     let half_h: float = h * 0.5;
@@ -192,7 +338,7 @@ fn _render_mandelbrot_ilp4(fb: int, w: int, h: int, tick: int) {
     }
 }
 
-// Demo 2: Procedural 2D Value Noise Terrain Heightfield (pure integer fixed-point)
+// Demo 2 (CPU): Procedural 2D Value Noise Terrain Heightfield
 fn _render_terrain(fb: int, w: int, h: int, tick: int) {
     let scroll_x: int = tick * 2;
     let scroll_y: int = tick;
@@ -240,11 +386,20 @@ fn _render_terrain(fb: int, w: int, h: int, tick: int) {
     }
 }
 
-// Live RGBA framebuffer rendered directly in pure Atherium SIMD128 and blitted via fb_blit (SYSCALL 0x7D)
-fn render_wath_frame(demo_id: int, tick: int, res_mode: int) {
-    let w: int = (res_mode == 2) ? 640 : ((res_mode == 1) ? 480 : 320);
-    let h: int = (res_mode == 2) ? 360 : ((res_mode == 1) ? 270 : 180);
-    let fb: int = heap_base() + 1572864; // 1.5 MiB offset -> fits 640x360x4 (921 KB) inside 4 MiB RAM
+// Dispatches pure-Atherium 2D shaders via gpu_dispatch_2d (1080p / 4K UHD) with CPU Wasm SIMD128 fallback
+fn render_wath_frame(demo_id: int, tick: int, res_mode: int, use_gpu: int) {
+    if (use_gpu == 1) {
+        let gw: int = (res_mode == 3) ? 3840 : ((res_mode == 2) ? 1920 : ((res_mode == 1) ? 1280 : 320));
+        let gh: int = (res_mode == 3) ? 2160 : ((res_mode == 2) ? 1080 : ((res_mode == 1) ? 720  : 180));
+        let kfn: int = (demo_id == 0) ? fn_addr(shade_plasma) : ((demo_id == 1) ? fn_addr(shade_mandelbrot) : fn_addr(shade_terrain));
+        if (gpu_dispatch_2d(kfn, gw, gh, tick) == 0) {
+            return;
+        }
+    }
+    // CPU Wasm SIMD128 fallback (capped to 640x360 so framebuffer stays inside 4 MiB linear RAM)
+    let w: int = (res_mode >= 2) ? 640 : ((res_mode == 1) ? 480 : 320);
+    let h: int = (res_mode >= 2) ? 360 : ((res_mode == 1) ? 270 : 180);
+    let fb: int = heap_base() + 1572864;
     if (demo_id == 0) {
         _render_plasma_simd(fb, w, h, tick);
     } else if (demo_id == 1) {
@@ -314,7 +469,6 @@ fn _print_hex64(v: int) {
 
 // Live pure-Atherium IEEE 802.3 CRC32 + FNV-1a 64-bit + DJB2 hash on arbitrary input
 fn run_wath_hash(ptr: int, len: int) {
-    // IEEE 802.3 CRC32
     let crc: int = 0xFFFFFFFF;
     for (let i: int = 0; i < len; i += 1) {
         crc = crc ^ (load8(ptr + i) & 255);
@@ -328,13 +482,11 @@ fn run_wath_hash(ptr: int, len: int) {
     }
     crc = (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
 
-    // FNV-1a 64-bit
-    let fnv: int = -3750763034362895579; // 0xCBF29CE484222325
+    let fnv: int = -3750763034362895579;
     for (let i: int = 0; i < len; i += 1) {
         fnv = (fnv ^ (load8(ptr + i) & 255)) * 1099511628211;
     }
 
-    // DJB2 32-bit
     let djb: int = 5381;
     for (let i: int = 0; i < len; i += 1) {
         djb = (((djb << 5) + djb) + (load8(ptr + i) & 255)) & 0xFFFFFFFF;

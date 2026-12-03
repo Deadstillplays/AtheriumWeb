@@ -1,7 +1,14 @@
-// WebAtherium (.wath) Browser App Runtime v1.1
-// Pure binary .wath container parser + IEEE 802.3 CRC32 verifier + WebAssembly 1.0 host
-// Bridges standard Atherium syscalls (print, arg_count/0x2D, arg_get/0x2E, fb_blit/0x7D, mem_*)
-// with zero hardcoded website content — 100% of UI, routing, filtering, and shaders run in .wath.
+// WebAtherium (.wath) Browser App Runtime v1.2
+// Pure binary .wath container parser + IEEE 802.3 CRC32 verifier + WebAssembly 1.0 SIMD128 host
+// + Generic WebGL2 executor for compiler-emitted .athbin -> GLSL ES 3.00 shaders (WATH_SEC_GPU).
+// Zero hardcoded website content or fragment shaders — 100% of UI, routing, filtering & shaders
+// are compiled directly from pure Atherium source into site.wath.
+
+const FULLSCREEN_VS = `#version 300 es
+void main() {
+  vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+  gl_Position = vec4(p, 0.0, 1.0);
+}`;
 
 export function wathCrc32(bytes) {
   let crc = 0xFFFFFFFF;
@@ -31,12 +38,66 @@ export function parseWath(buffer) {
     sections[tag] = u8.slice(pos + 8, pos + 8 + slen);
     pos += 8 + slen;
   }
-  const meta = sections[3] ? JSON.parse(new TextDecoder().decode(sections[3])) : {};
+  const dec = new TextDecoder();
+  const meta = sections[3] ? JSON.parse(dec.decode(sections[3])) : {};
+  const gpuShaders = new Map();
+  if (sections[5] && sections[5].length >= 2) {
+    const g = sections[5];
+    const gdv = new DataView(g.buffer, g.byteOffset, g.byteLength);
+    const cnt = gdv.getUint16(0, true);
+    let gp = 2;
+    for (let i = 0; i < cnt && gp + 8 <= g.length; i++) {
+      const fnPc = gdv.getUint32(gp, true);
+      const glslLen = gdv.getUint32(gp + 4, true);
+      gp += 8;
+      if (gp + glslLen > g.length) break;
+      gpuShaders.set(fnPc, dec.decode(g.subarray(gp, gp + glslLen)));
+      gp += glslLen;
+    }
+  }
   meta.crc32_hex = '0x' + expectCrc.toString(16).toUpperCase().padStart(8, '0');
   meta.total_bytes = u8.length;
   meta.mem_pages = memPages;
   meta.entry = entry;
-  return { meta, athbin: sections[1], wasm: sections[2] };
+  meta.gpu_shader_count = gpuShaders.size;
+  return { meta, athbin: sections[1], wasm: sections[2], gpuShaders };
+}
+
+function compileGpuProgram(gl, fragSrc) {
+  const vs = gl.createShader(gl.VERTEX_SHADER);
+  gl.shaderSource(vs, FULLSCREEN_VS);
+  gl.compileShader(vs);
+  if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) {
+    console.warn('WATH GPU VS error:', gl.getShaderInfoLog(vs));
+    gl.deleteShader(vs);
+    return null;
+  }
+  const fs = gl.createShader(gl.FRAGMENT_SHADER);
+  gl.shaderSource(fs, fragSrc);
+  gl.compileShader(fs);
+  if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) {
+    console.warn('WATH GPU FS error:', gl.getShaderInfoLog(fs));
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    return null;
+  }
+  const prog = gl.createProgram();
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    console.warn('WATH GPU link error:', gl.getProgramInfoLog(prog));
+    gl.deleteProgram(prog);
+    return null;
+  }
+  return {
+    prog,
+    uW: gl.getUniformLocation(prog, 'u_w'),
+    uH: gl.getUniformLocation(prog, 'u_h'),
+    uArg0: gl.getUniformLocation(prog, 'u_arg0'),
+  };
 }
 
 export async function loadWath(url) {
@@ -51,7 +112,7 @@ export async function loadWath(url) {
   let mem = null;
   let curArgs = [];
   let outChunks = [];
-  let curCanvasCtx = null;
+  let curStage = null; // { ctx2d, cv2d, gl, cvGl, glPrograms, lastBackend, lastW, lastH }
   let curImageData = null;
   const t0 = BigInt(Math.floor(performance.now() * 1e6));
 
@@ -72,7 +133,7 @@ export async function loadWath(url) {
         const dv = new DataView(mem.buffer);
         // SYS_ARG_COUNT (0x2D)
         if (id === 0x2D) return BigInt(curArgs.length);
-        // SYS_ARG_GET (0x2E): R0=idx, R1=dst_ptr, R2=max_len -> bytes copied
+        // SYS_ARG_GET (0x2E)
         if (id === 0x2E) {
           const idx = Number(r0), dst = Number(r1) >>> 0, cap = Number(r2) >>> 0;
           if (idx < 0 || idx >= curArgs.length || cap === 0) return 0n;
@@ -82,20 +143,57 @@ export async function loadWath(url) {
           if (n < cap) u8[dst + n] = 0;
           return BigInt(n);
         }
+        // SYS_GPU_DISPATCH_2D (0x97): R0=fn_pc, R1=w, R2=h, R3=arg0 -> 0 on GPU dispatch, -1 fallback
+        if (id === 0x97) {
+          if (!curStage || !curStage.gl) return -1n;
+          const fnPc = Number(r0) >>> 0;
+          const w = Number(r1) | 0, h = Number(r2) | 0, arg0 = Number(r3) | 0;
+          if (w <= 0 || h <= 0) return -1n;
+          const fragSrc = mod.gpuShaders.get(fnPc);
+          if (!fragSrc) return -1n;
+          const gl = curStage.gl;
+          let entry = curStage.glPrograms.get(fnPc);
+          if (entry === undefined) {
+            entry = compileGpuProgram(gl, fragSrc);
+            curStage.glPrograms.set(fnPc, entry);
+          }
+          if (!entry) return -1n;
+          if (curStage.cvGl.width !== w || curStage.cvGl.height !== h) {
+            curStage.cvGl.width = w;
+            curStage.cvGl.height = h;
+          }
+          if (curStage.cvGl.style.display !== 'block') curStage.cvGl.style.display = 'block';
+          if (curStage.cv2d && curStage.cv2d.style.display !== 'none') curStage.cv2d.style.display = 'none';
+          gl.viewport(0, 0, w, h);
+          gl.useProgram(entry.prog);
+          gl.uniform1i(entry.uW, w);
+          gl.uniform1i(entry.uH, h);
+          gl.uniform1i(entry.uArg0, arg0);
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+          curStage.lastBackend = 'gpu';
+          curStage.lastW = w;
+          curStage.lastH = h;
+          return 0n;
+        }
         // SYS_FB_BLIT (0x7D): R0=fb_id, R1=rgba_ptr, R2=w, R3=h -> 0
         if (id === 0x7D) {
-          if (!curCanvasCtx) return -1n;
+          if (!curStage || !curStage.ctx2d) return -1n;
           const ptr = Number(r1) >>> 0, w = Number(r2) | 0, h = Number(r3) | 0;
           if (w <= 0 || h <= 0) return -1n;
-          if (curCanvasCtx.canvas.width !== w || curCanvasCtx.canvas.height !== h) {
-            curCanvasCtx.canvas.width = w;
-            curCanvasCtx.canvas.height = h;
+          if (curStage.cvGl && curStage.cvGl.style.display !== 'none') curStage.cvGl.style.display = 'none';
+          if (curStage.cv2d.style.display !== 'block') curStage.cv2d.style.display = 'block';
+          if (curStage.cv2d.width !== w || curStage.cv2d.height !== h) {
+            curStage.cv2d.width = w;
+            curStage.cv2d.height = h;
           }
           if (!curImageData || curImageData.width !== w || curImageData.height !== h) {
-            curImageData = curCanvasCtx.createImageData(w, h);
+            curImageData = curStage.ctx2d.createImageData(w, h);
           }
           curImageData.data.set(u8.subarray(ptr, ptr + w * h * 4));
-          curCanvasCtx.putImageData(curImageData, 0, 0);
+          curStage.ctx2d.putImageData(curImageData, 0, 0);
+          curStage.lastBackend = 'cpu';
+          curStage.lastW = w;
+          curStage.lastH = h;
           return 0n;
         }
         // Memory & string builtins
@@ -140,10 +238,10 @@ export async function loadWath(url) {
 
   return {
     meta: mod.meta,
-    invoke(args = [], canvasCtx = null) {
+    invoke(args = [], stage = null) {
       curArgs = args.map(String);
       outChunks = [];
-      curCanvasCtx = canvasCtx;
+      curStage = stage;
       const rc = Number(instance.exports.main());
       return { rc, out: outChunks.join('') };
     }
@@ -179,13 +277,14 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     cat: 'all',
     query: '',
     demo: '0',
-    res: '1',
+    res: '2',      // default: 1080p (1920x1080)
+    backend: '1',  // default: GPU WebGL2 (.athbin -> GLSL ES 3.00)
     theme: (() => { try { return localStorage.getItem('ath_theme') || 'auto'; } catch (_) { return 'auto'; } })(),
-    hashInput: 'Atherium v0.26.0',
+    hashInput: 'Atherium v0.27.0',
   };
   applyTheme(state.theme);
 
-  const metaLine = `${app.meta.crc32_hex}|${app.meta.total_bytes}|${app.meta.wasm_bytes}|${app.meta.athbin_bytes}|${app.meta.mem_pages}|${app.meta.boot_ms}`;
+  const metaLine = `${app.meta.crc32_hex}|${app.meta.total_bytes}|${app.meta.wasm_bytes}|${app.meta.athbin_bytes}|${app.meta.mem_pages}|${app.meta.boot_ms}|${app.meta.gpu_shader_count}`;
   let rafId = 0;
   let frameTick = 0;
   let lastFpsT = performance.now();
@@ -195,34 +294,49 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
   }
 
-  function syncResPills() {
+  function syncCanvasPills() {
     root.querySelectorAll('[data-wath-res]').forEach((b) => {
       b.classList.toggle('active', b.getAttribute('data-wath-res') === state.res);
+    });
+    root.querySelectorAll('[data-wath-backend]').forEach((b) => {
+      b.classList.toggle('active', b.getAttribute('data-wath-backend') === state.backend);
     });
   }
 
   function startCanvasIfPresent() {
     stopAnim();
-    const cv = document.getElementById('wath-canvas');
-    if (!cv) return;
-    syncResPills();
-    const ctx = cv.getContext('2d');
+    const cv2d = document.getElementById('wath-canvas');
+    const cvGl = document.getElementById('wath-gl-canvas');
+    if (!cv2d && !cvGl) return;
+    syncCanvasPills();
+
+    const ctx2d = cv2d ? cv2d.getContext('2d') : null;
+    const gl = cvGl ? cvGl.getContext('webgl2', { antialias: false, depth: false, stencil: false, powerPreference: 'high-performance' }) : null;
+    const stage = { ctx2d, cv2d, gl, cvGl, glPrograms: new Map(), lastBackend: 'gpu', lastW: 0, lastH: 0 };
+
     const fpsEl = document.getElementById('wath-fps');
     lastFpsT = performance.now();
     fpsFrames = 0;
     let sumMs = 0;
+
     const step = () => {
-      if (!document.getElementById('wath-canvas')) { stopAnim(); return; }
+      if (!document.getElementById('wath-canvas') && !document.getElementById('wath-gl-canvas')) { stopAnim(); return; }
       const t0 = performance.now();
-      app.invoke(['frame', state.demo, String(frameTick++), state.res], ctx);
+      app.invoke(['frame', state.demo, String(frameTick++), state.res, state.backend], stage);
       sumMs += performance.now() - t0;
       fpsFrames++;
       const now = performance.now();
       if (now - lastFpsT >= 400) {
         const fps = Math.round((fpsFrames * 1000) / (now - lastFpsT));
         const avgMs = sumMs / fpsFrames;
-        const dim = state.res === '2' ? '640x360 HD' : (state.res === '1' ? '480x270' : '320x180');
-        if (fpsEl) fpsEl.textContent = `${fps} FPS · ${avgMs.toFixed(1)} ms/frame · ${dim} RGBA via fb_blit (Wasm SIMD128)`;
+        const dimTag = (stage.lastW === 3840) ? '3840x2160 (4K UHD)'
+                     : (stage.lastW === 1920) ? '1920x1080 (1080p)'
+                     : (stage.lastW === 1280) ? '1280x720 (720p)'
+                     : `${stage.lastW}x${stage.lastH}`;
+        const modeTag = stage.lastBackend === 'gpu'
+          ? 'GPU WebGL2 (.athbin -> GLSL ES 3.00)'
+          : 'CPU Wasm SIMD128 (fb_blit)';
+        if (fpsEl) fpsEl.textContent = `${fps} FPS · ${avgMs.toFixed(1)} ms/frame · ${dimTag} · ${modeTag}`;
         fpsFrames = 0;
         sumMs = 0;
         lastFpsT = now;
@@ -254,7 +368,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
   }
 
   // Event delegation — all state transitions call back into site.wath
-  root.addEventListener('click', async (ev) => {
+  root.addEventListener('click', (ev) => {
     const nav = ev.target.closest('[data-wath-nav]');
     if (nav) {
       ev.preventDefault();
@@ -280,7 +394,13 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const resBtn = ev.target.closest('[data-wath-res]');
     if (resBtn) {
       state.res = resBtn.getAttribute('data-wath-res');
-      syncResPills();
+      syncCanvasPills();
+      return;
+    }
+    const bkBtn = ev.target.closest('[data-wath-backend]');
+    if (bkBtn) {
+      state.backend = bkBtn.getAttribute('data-wath-backend');
+      syncCanvasPills();
       return;
     }
     const th = ev.target.closest('[data-wath-theme]');
@@ -304,29 +424,6 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         }
         return;
       }
-      if (a === 'close-modal') {
-        const m = document.getElementById('wath-src-modal');
-        if (m) m.style.display = 'none';
-        return;
-      }
-    }
-    const vw = ev.target.closest('[data-wath-view]');
-    if (vw) {
-      const url = vw.getAttribute('data-wath-view');
-      const title = vw.getAttribute('data-wath-title') || url;
-      const m = document.getElementById('wath-src-modal');
-      const mt = document.getElementById('wath-modal-title');
-      const mc = document.getElementById('wath-modal-code');
-      if (m && mt && mc) {
-        mt.textContent = title;
-        mc.textContent = 'Loading ' + url + '...';
-        m.style.display = 'flex';
-        try {
-          const txt = await (await fetch(url)).text();
-          mc.textContent = txt;
-        } catch (e) { mc.textContent = 'Could not load source: ' + e; }
-      }
-      return;
     }
     const cp = ev.target.closest('[data-wath-copy]');
     if (cp) {
