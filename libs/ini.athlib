@@ -1,0 +1,218 @@
+// ini.athlib — Pure-Atherium Sectioned INI / .athcfg / .aththeme Parser & Serializer
+// Supports [sections], key=value, # and ; comments, quoted values, get/set, and round-trip serialization.
+// Zero libc, 100% bounds-checked, 4-engine bit-exact.
+
+use alloc;
+use str;
+
+// IniDoc layout (40 bytes):
+//   +0  count (int)
+//   +8  cap   (int)
+//   +16 secs  (int) array of StrBuf handles
+//   +24 keys  (int) array of StrBuf handles
+//   +32 vals  (int) array of StrBuf handles
+
+fn ini_new(h: int) -> int {
+    let cap: int = 128;
+    let doc: int = heap_alloc(h, 40);
+    if (doc == 0) { return 0; }
+    store64(doc, 0);
+    store64(doc + 8, cap);
+    store64(doc + 16, heap_alloc(h, cap * 8));
+    store64(doc + 24, heap_alloc(h, cap * 8));
+    store64(doc + 32, heap_alloc(h, cap * 8));
+    return doc;
+}
+
+fn ini_free(h: int, doc: int) {
+    if (doc == 0) { return; }
+    let n: int = load64(doc);
+    let sa: int = load64(doc + 16);
+    let ka: int = load64(doc + 24);
+    let va: int = load64(doc + 32);
+    for (let i: int = 0; i < n; i += 1) {
+        sb_free(h, load64(sa + i * 8));
+        sb_free(h, load64(ka + i * 8));
+        sb_free(h, load64(va + i * 8));
+    }
+    heap_free(h, sa);
+    heap_free(h, ka);
+    heap_free(h, va);
+    heap_free(h, doc);
+}
+
+fn ini_count(doc: int) -> int { return load64(doc); }
+
+fn _ini_sb_eq(sb: int, p: int, l: int) -> int {
+    if (sb_len(sb) != l) { return 0; }
+    let sp: int = sb_str(sb);
+    for (let i: int = 0; i < l; i += 1) {
+        if (load8(sp + i) != load8(p + i)) { return 0; }
+    }
+    return 1;
+}
+
+fn _ini_is_ws(c: int) -> int {
+    return (c == 32 || c == 9 || c == 13) ? 1 : 0;
+}
+
+fn ini_set_sb(h: int, doc: int, sec_sb: int, key: int, kl: int, val: int, vl: int) {
+    let sec: int = sb_str(sec_sb);
+    let sl: int = sb_len(sec_sb);
+    let n: int = load64(doc);
+    let sa: int = load64(doc + 16);
+    let ka: int = load64(doc + 24);
+    let va: int = load64(doc + 32);
+    for (let i: int = 0; i < n; i += 1) {
+        if (_ini_sb_eq(load64(sa + i * 8), sec, sl) && _ini_sb_eq(load64(ka + i * 8), key, kl)) {
+            let vsb: int = load64(va + i * 8);
+            sb_clear(vsb);
+            if (vl > 0) { sb_append_raw(h, vsb, val, vl); }
+            return;
+        }
+    }
+    let cap: int = load64(doc + 8);
+    if (n >= cap) { return; }
+    let ssb: int = sb_new(h, sl + 8);
+    let ksb: int = sb_new(h, kl + 8);
+    let vsb: int = sb_new(h, vl + 8);
+    if (sl > 0) { sb_append_raw(h, ssb, sec, sl); }
+    if (kl > 0) { sb_append_raw(h, ksb, key, kl); }
+    if (vl > 0) { sb_append_raw(h, vsb, val, vl); }
+    store64(sa + n * 8, ssb);
+    store64(ka + n * 8, ksb);
+    store64(va + n * 8, vsb);
+    store64(doc, n + 1);
+}
+
+fn ini_set(h: int, doc: int, sec: str, key: str, val: str) {
+    let ssb: int = sb_new(h, str_len(sec) + 8);
+    if (str_len(sec) > 0) { sb_append_raw(h, ssb, sec, str_len(sec)); }
+    ini_set_sb(h, doc, ssb, key, str_len(key), val, str_len(val));
+    sb_free(h, ssb);
+}
+
+fn ini_parse(h: int, src: int, slen: int) -> int {
+    let doc: int = ini_new(h);
+    if (doc == 0) { return 0; }
+    let cur_sec: int = sb_new(h, 32);
+    let pos: int = 0;
+    while (pos < slen) {
+        let eol: int = pos;
+        while (eol < slen && load8(src + eol) != 10) { eol += 1; }
+        let a: int = pos;
+        let b: int = eol;
+        while (a < b && _ini_is_ws(load8(src + a))) { a += 1; }
+        while (b > a && _ini_is_ws(load8(src + b - 1))) { b -= 1; }
+        if (a < b) {
+            let c0: int = load8(src + a);
+            if (c0 == 35 || c0 == 59) {
+                // Comment line
+            } else if (c0 == 91) {
+                // [section]
+                let rb: int = a + 1;
+                while (rb < b && load8(src + rb) != 93) { rb += 1; }
+                let sa: int = a + 1;
+                let sb2: int = rb;
+                while (sa < sb2 && _ini_is_ws(load8(src + sa))) { sa += 1; }
+                while (sb2 > sa && _ini_is_ws(load8(src + sb2 - 1))) { sb2 -= 1; }
+                sb_clear(cur_sec);
+                if (sb2 > sa) { sb_append_raw(h, cur_sec, src + sa, sb2 - sa); }
+            } else {
+                // key = value
+                let eq: int = a;
+                while (eq < b && load8(src + eq) != 61) { eq += 1; }
+                if (eq < b) {
+                    let ka: int = a;
+                    let kb: int = eq;
+                    while (kb > ka && _ini_is_ws(load8(src + kb - 1))) { kb -= 1; }
+                    let va: int = eq + 1;
+                    let vb: int = b;
+                    while (va < vb && _ini_is_ws(load8(src + va))) { va += 1; }
+                    // Strip surrounding double or single quotes
+                    if (vb - va >= 2) {
+                        let qc: int = load8(src + va);
+                        if ((qc == 34 || qc == 39) && load8(src + vb - 1) == qc) {
+                            va += 1;
+                            vb -= 1;
+                        }
+                    }
+                    ini_set_sb(h, doc, cur_sec, src + ka, kb - ka, src + va, vb - va);
+                }
+            }
+        }
+        pos = eol + 1;
+    }
+    sb_free(h, cur_sec);
+    return doc;
+}
+
+// Get value strptr for (sec, key), or 0 if not found.
+fn ini_get(doc: int, sec: str, key: str) -> int {
+    let n: int = load64(doc);
+    let sa: int = load64(doc + 16);
+    let ka: int = load64(doc + 24);
+    let va: int = load64(doc + 32);
+    let sl: int = str_len(sec);
+    let kl: int = str_len(key);
+    for (let i: int = 0; i < n; i += 1) {
+        if (_ini_sb_eq(load64(sa + i * 8), sec, sl) && _ini_sb_eq(load64(ka + i * 8), key, kl)) {
+            return sb_str(load64(va + i * 8));
+        }
+    }
+    return 0;
+}
+
+fn ini_has(doc: int, sec: str, key: str) -> int {
+    return ini_get(doc, sec, key) != 0 ? 1 : 0;
+}
+
+fn ini_get_int(doc: int, sec: str, key: str, default_val: int) -> int {
+    let s: int = ini_get(doc, sec, key);
+    if (s == 0) { return default_val; }
+    let sl: int = str_len(s);
+    if (sl == 0) { return default_val; }
+    let neg: int = 0;
+    let i: int = 0;
+    if (load8(s) == 45) { neg = 1; i = 1; }
+    if (i >= sl) { return default_val; }
+    let acc: int = 0;
+    while (i < sl) {
+        let c: int = load8(s + i);
+        if (c < 48 || c > 57) { return default_val; }
+        acc = acc * 10 + (c - 48);
+        i += 1;
+    }
+    return neg ? (0 - acc) : acc;
+}
+
+// Serialize document to out_sb (clears out_sb first).
+fn ini_serialize(h: int, doc: int, out_sb: int) {
+    sb_clear(out_sb);
+    let n: int = load64(doc);
+    let sa: int = load64(doc + 16);
+    let ka: int = load64(doc + 24);
+    let va: int = load64(doc + 32);
+    let last_sec: int = sb_new(h, 32);
+    let emitted_sec: int = 0;
+    for (let i: int = 0; i < n; i += 1) {
+        let ssb: int = load64(sa + i * 8);
+        let ksb: int = load64(ka + i * 8);
+        let vsb: int = load64(va + i * 8);
+        if (sb_len(ssb) > 0 && (!emitted_sec || !_ini_sb_eq(last_sec, sb_str(ssb), sb_len(ssb)))) {
+            if (sb_len(out_sb) > 0) { sb_push_char(h, out_sb, 10); }
+            sb_push_char(h, out_sb, 91);
+            sb_append_raw(h, out_sb, sb_str(ssb), sb_len(ssb));
+            sb_push_char(h, out_sb, 93);
+            sb_push_char(h, out_sb, 10);
+            sb_clear(last_sec);
+            sb_append_raw(h, last_sec, sb_str(ssb), sb_len(ssb));
+            emitted_sec = 1;
+        }
+        sb_append_raw(h, out_sb, sb_str(ksb), sb_len(ksb));
+        sb_push_char(h, out_sb, 61);
+        sb_append_raw(h, out_sb, sb_str(vsb), sb_len(vsb));
+        sb_push_char(h, out_sb, 10);
+    }
+    sb_free(h, last_sec);
+}

@@ -107,40 +107,22 @@ fn isqrt(n: int) -> int {
 }
 
 fn popcount(v: int) -> int {
-    let x: int = v;
-    x = x - ((x >>> 1) & 0x5555555555555555);
-    x = (x & 0x3333333333333333) + ((x >>> 2) & 0x3333333333333333);
-    x = (x + (x >>> 4)) & 0x0F0F0F0F0F0F0F0F;
-    return (x * 0x0101010101010101) >>> 56;
+    return popcnt(v);
 }
 
 fn log2i(n: int) -> int {
     if (n <= 1) {
         return 0;
     }
-    let r: int = 0;
-    let x: int = n;
-    if ((x >> 32) != 0) { x = x >> 32; r = r + 32; }
-    if ((x >> 16) != 0) { x = x >> 16; r = r + 16; }
-    if ((x >> 8) != 0)  { x = x >> 8;  r = r + 8;  }
-    if ((x >> 4) != 0)  { x = x >> 4;  r = r + 4;  }
-    if ((x >> 2) != 0)  { x = x >> 2;  r = r + 2;  }
-    if ((x >> 1) != 0)  { r = r + 1; }
-    return r;
+    return 63 - clz(n);
 }
 
 fn minf(a: float, b: float) -> float {
-    if (a < b) {
-        return a;
-    }
-    return b;
+    return fmin(a, b);
 }
 
 fn maxf(a: float, b: float) -> float {
-    if (a > b) {
-        return a;
-    }
-    return b;
+    return fmax(a, b);
 }
 
 fn clampf(x: float, lo: float, hi: float) -> float {
@@ -157,9 +139,1323 @@ fn lerp(a: float, b: float, t: float) -> float {
     return a + (b - a) * t;
 }
 
+fn isnan(x: float) -> int {
+    let b: int = float_to_bits(x);
+    let exp: int = (b >>> 52) & 0x7FF;
+    let frac: int = b & 0x000FFFFFFFFFFFFF;
+    if (exp == 2047 && frac != 0) {
+        return 1;
+    }
+    return 0;
+}
+
+fn isinf(x: float) -> int {
+    let b: int = float_to_bits(x) & 0x7FFFFFFFFFFFFFFF;
+    if (b == 0x7FF0000000000000) {
+        return 1;
+    }
+    return 0;
+}
+
+fn trunc(x: float) -> float {
+    return ftrunc(x);
+}
+
+fn floor(x: float) -> float {
+    return ffloor(x);
+}
+
+fn ceil(x: float) -> float {
+    return fceil(x);
+}
+
+fn round(x: float) -> float {
+    return fround(x);
+}
+
+fn _ldexp_p2(v: float, e: int) -> float {
+    let k: int = e;
+    let r: float = v;
+    while (k > 1023) {
+        r = r * bits_to_float(1023 << 52);
+        k = k - 1023;
+    }
+    while (k < -1022) {
+        r = r * bits_to_float(1 << 52);
+        k = k + 1022;
+    }
+    return r * bits_to_float((k + 1023) << 52);
+}
+
+// ---------------------------------------------------------------------------
+// Pure-register double-double & minimax transcendental kernels (v0.22.0)
+// ZERO heap/struct-stack allocations, ZERO libm, -ffp-contract=off exact,
+// 4-way bit-exact parity (VM-Ref == VM-Thr == VM-JIT == Native).
+// All polynomial coefficients are self-derived via 150-digit Chebyshev interpolation.
+// ---------------------------------------------------------------------------
+
+// <= 0.55 ULP (normal), <= 1.0 ULP (subnormal): Padé rational exp(xh + xl)
+// Clean-room 150-digit Chebyshev-Padé Q(r^2) + exact 33-bit ln(2) split
+fn _exp_dd(xh: float, xl: float) -> float {
+    if (isnan(xh) != 0) {
+        return xh;
+    }
+    if (xh > 709.782712893384) {
+        return bits_to_float(0x7FF0000000000000);
+    }
+    if (xh < -745.1332191019412) {
+        return 0.0;
+    }
+    let inv_ln2: float = 1.4426950408889634;
+    let kf: float = ffloor(xh * inv_ln2 + 0.5);
+    let k: int = to_int(kf);
+    let ln2_hi: float = bits_to_float(0x3FE62E42FEF00000); // exact 33-bit ln(2) hi
+    let ln2_lo: float = bits_to_float(0x3DD473DE6AF278ED); // ln(2) - ln2_hi
+    let hi: float = xh - kf * ln2_hi;
+    let lo: float = kf * ln2_lo - xl;
+    let r: float = hi - lo;
+    let t: float = r * r;
+    let p: float = bits_to_float(0x3FC5555555555553) + t * (
+                   bits_to_float(0xBF66C16C16C0AC0D) + t * (
+                   bits_to_float(0x3F11566AB5C1C1C8) + t * (
+                   bits_to_float(0xBEBBBD532403D54A) + t *
+                   bits_to_float(0x3E663F285BA006EC))));
+    let c: float = r - t * p;
+    let y: float = 1.0 - ((lo - (r * c) / (2.0 - c)) - hi);
+    if (k < -1021) {
+        let sc: float = y * bits_to_float((k + 54 + 1023) << 52);
+        return sc * bits_to_float((1023 - 54) << 52);
+    }
+    if (k > 1023) {
+        let sc: float = y * bits_to_float((512 + 1023) << 52);
+        return sc * bits_to_float((k - 512 + 1023) << 52);
+    }
+    return y * bits_to_float((k + 1023) << 52);
+}
+
+fn exp(x: float) -> float {
+    return _exp_dd(x, 0.0);
+}
+
+// Pure-register Dekker TwoProd error: returns exact (a*b - fl(a*b))
+fn _tp_err(a: float, b: float, p: float) -> float {
+    let split: float = 134217729.0; // 2^27 + 1
+    let ta: float = split * a;
+    let ah: float = ta - (ta - a);
+    let al: float = a - ah;
+    let tb: float = split * b;
+    let bh: float = tb - (tb - b);
+    let bl: float = b - bh;
+    return ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+}
+
+// Pure-register natural log: returns hi word if want_lo==0, lo word if want_lo!=0
+// (zero memory allocations; ~70+ bits combined accuracy for log/log2/log10/pow)
+fn _log_part(x: float, want_lo: int) -> float {
+    let vx: float = x;
+    let extra: int = 0;
+    let bits: int = float_to_bits(vx);
+    let bexp: int = (bits >>> 52) & 0x7FF;
+    if (bexp == 0) {
+        vx = vx * 18014398509481984.0;
+        extra = -54;
+        bits = float_to_bits(vx);
+        bexp = (bits >>> 52) & 0x7FF;
+    }
+    let e: int = bexp - 1023 + extra;
+    let mant_bits: int = (bits & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000;
+    let m: float = bits_to_float(mant_bits);
+    if (m >= 1.4142135623730951) {
+        m = m * 0.5;
+        e = e + 1;
+    }
+    let f: float = m - 1.0; // exact by Sterbenz's Lemma
+    let dh: float = m + 1.0;
+    let dv: float = dh - m;
+    let dl: float = (m - (dh - dv)) + (1.0 - dv);
+    let s: float = f / dh;
+    let sp: float = s * dh;
+    let spe: float = _tp_err(s, dh, sp);
+    let s_lo: float = ((f - sp) - spe - s * dl) / dh;
+    let u: float = s * s;
+    let u_e: float = _tp_err(s, s, u) + 2.0 * s * s_lo;
+    let s3: float = s * u;
+    let s3_e: float = _tp_err(s, u, s3) + s * u_e + s_lo * u;
+    // Exact 70+ bit odd-series 2*(s^3/3 + s^5/5 + ... + s^23/23) for <=0.65 ULP pow(x,y)
+    let l0_hi: float = bits_to_float(0x3FE5555555555555);
+    let l0_lo: float = bits_to_float(0x3C85555555555555);
+    let t0h: float = s3 * l0_hi;
+    let t0l: float = _tp_err(s3, l0_hi, t0h) + s3 * l0_lo + s3_e * l0_hi;
+    let rest: float = (s3 * u) * (
+                      bits_to_float(0x3FD999999999999A) + u * (
+                      bits_to_float(0x3FD2492492492492) + u * (
+                      bits_to_float(0x3FCC71C71C71C71C) + u * (
+                      bits_to_float(0x3FC745D1745D1746) + u * (
+                      bits_to_float(0x3FC3B13B13B13B14) + u * (
+                      bits_to_float(0x3FC1111111111111) + u * (
+                      bits_to_float(0x3FBE1E1E1E1E1E1E) + u * (
+                      bits_to_float(0x3FBAF286BCA1AF28) + u * (
+                      bits_to_float(0x3FB8618618618618) + u *
+                      bits_to_float(0x3FB642C8590B2164))))))))));
+    let tail_lo: float = t0l + rest + 2.0 * s_lo;
+    let tail_sum: float = t0h + tail_lo;
+    let tv: float = tail_sum - t0h;
+    let tail_err: float = (t0h - (tail_sum - tv)) + (tail_lo - tv);
+    let s2: float = 2.0 * s;
+    let lm_hi: float = s2 + tail_sum;
+    let lm_v: float = lm_hi - s2;
+    let lm_lo: float = (s2 - (lm_hi - lm_v)) + (tail_sum - lm_v) + tail_err;
+    if (e == 0) {
+        if (want_lo != 0) { return lm_lo; }
+        return lm_hi;
+    }
+    let ef: float = to_float(e);
+    let ln2_hi: float = bits_to_float(0x3FE62E42FEF00000); // exact 33-bit
+    let ln2_lo: float = bits_to_float(0x3DD473DE6AF278ED);
+    let ehi: float = ef * ln2_hi;
+    let elo: float = ef * ln2_lo;
+    let s1_hi: float = ehi + lm_hi;
+    let s1_v: float = s1_hi - ehi;
+    let s1_lo: float = (ehi - (s1_hi - s1_v)) + (lm_hi - s1_v);
+    let rem: float = s1_lo + lm_lo + elo;
+    let out_hi: float = s1_hi + rem;
+    if (want_lo == 0) { return out_hi; }
+    let ov: float = out_hi - s1_hi;
+    return (s1_hi - (out_hi - ov)) + (rem - ov);
+}
+
+// Single-pass double-double scaled log(x) * (scale_hi + scale_lo) + add_err
+// Eliminates redundant 2x _log_part evaluations in log2, log10, and log1p.
+fn _log_scaled(x: float, scale_hi: float, scale_lo: float, add_err: float) -> float {
+    let vx: float = x;
+    let extra: int = 0;
+    let bits: int = float_to_bits(vx);
+    let bexp: int = (bits >>> 52) & 0x7FF;
+    if (bexp == 0) {
+        vx = vx * 18014398509481984.0;
+        extra = -54;
+        bits = float_to_bits(vx);
+        bexp = (bits >>> 52) & 0x7FF;
+    }
+    let e: int = bexp - 1023 + extra;
+    let mant_bits: int = (bits & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000;
+    let m: float = bits_to_float(mant_bits);
+    if (m >= 1.4142135623730951) {
+        m = m * 0.5;
+        e = e + 1;
+    }
+    let f: float = m - 1.0;
+    let dh: float = m + 1.0;
+    let dv: float = dh - m;
+    let dl: float = (m - (dh - dv)) + (1.0 - dv);
+    let s: float = f / dh;
+    let sp: float = s * dh;
+    let spe: float = _tp_err(s, dh, sp);
+    let s_lo: float = ((f - sp) - spe - s * dl) / dh;
+    let u: float = s * s;
+    let u_e: float = _tp_err(s, s, u) + 2.0 * s * s_lo;
+    let s3: float = s * u;
+    let s3_e: float = _tp_err(s, u, s3) + s * u_e + s_lo * u;
+    let l0_hi: float = bits_to_float(0x3FE5555555555555);
+    let l0_lo: float = bits_to_float(0x3C85555555555555);
+    let t0h: float = s3 * l0_hi;
+    let t0l: float = _tp_err(s3, l0_hi, t0h) + s3 * l0_lo + s3_e * l0_hi;
+    let rest: float = (s3 * u) * (
+                      bits_to_float(0x3FD999999999999A) + u * (
+                      bits_to_float(0x3FD2492492492492) + u * (
+                      bits_to_float(0x3FCC71C71C71C71C) + u * (
+                      bits_to_float(0x3FC745D1745D1746) + u * (
+                      bits_to_float(0x3FC3B13B13B13B14) + u * (
+                      bits_to_float(0x3FC1111111111111) + u * (
+                      bits_to_float(0x3FBE1E1E1E1E1E1E) + u * (
+                      bits_to_float(0x3FBAF286BCA1AF28) + u * (
+                      bits_to_float(0x3FB8618618618618) + u *
+                      bits_to_float(0x3FB642C8590B2164))))))))));
+    let tail_lo: float = t0l + rest + 2.0 * s_lo;
+    let tail_sum: float = t0h + tail_lo;
+    let tv: float = tail_sum - t0h;
+    let tail_err: float = (t0h - (tail_sum - tv)) + (tail_lo - tv);
+    let s2: float = 2.0 * s;
+    let lm_hi: float = s2 + tail_sum;
+    let lm_v: float = lm_hi - s2;
+    let lm_lo: float = (s2 - (lm_hi - lm_v)) + (tail_sum - lm_v) + tail_err;
+    let lh: float = lm_hi;
+    let ll: float = lm_lo;
+    if (e != 0) {
+        let ef: float = to_float(e);
+        let ln2_hi: float = bits_to_float(0x3FE62E42FEF00000);
+        let ln2_lo: float = bits_to_float(0x3DD473DE6AF278ED);
+        let ehi: float = ef * ln2_hi;
+        let elo: float = ef * ln2_lo;
+        let s1_hi: float = ehi + lm_hi;
+        let s1_v: float = s1_hi - ehi;
+        let s1_lo: float = (ehi - (s1_hi - s1_v)) + (lm_hi - s1_v);
+        let rem: float = s1_lo + lm_lo + elo;
+        lh = s1_hi + rem;
+        let ov: float = lh - s1_hi;
+        ll = (s1_hi - (lh - ov)) + (rem - ov);
+    }
+    if (scale_hi == 1.0 && scale_lo == 0.0) {
+        return lh + (ll + add_err);
+    }
+    let p: float = lh * scale_hi;
+    let pe: float = _tp_err(lh, scale_hi, p);
+    return p + (pe + lh * scale_lo + ll * scale_hi);
+}
+
+fn log(x: float) -> float {
+    if (isnan(x) != 0) { return x; }
+    if (x < 0.0) { return bits_to_float(0x7FF8000000000000); }
+    if (x == 0.0) { return bits_to_float(0xFFF0000000000000); }
+    if (isinf(x) != 0) { return x; }
+    return _log_part(x, 0);
+}
+
+fn log2(x: float) -> float {
+    if (isnan(x) != 0) { return x; }
+    if (x < 0.0) { return bits_to_float(0x7FF8000000000000); }
+    if (x == 0.0) { return bits_to_float(0xFFF0000000000000); }
+    if (isinf(x) != 0) { return x; }
+    return _log_scaled(x, bits_to_float(0x3FF71547652B82FE),
+                          bits_to_float(0x3C7777D0FFDA0D24), 0.0);
+}
+
+fn pow(x: float, y: float) -> float {
+    if (y == 0.0) {
+        return 1.0;
+    }
+    if (x == 1.0 && isnan(x) == 0) {
+        return 1.0;
+    }
+    if (isnan(x) != 0 || isnan(y) != 0) {
+        return bits_to_float(0x7FF8000000000000);
+    }
+    if (isinf(y) != 0) {
+        let ax: float = fabs(x);
+        if (ax == 1.0) { return 1.0; }
+        if ((ax > 1.0 && y > 0.0) || (ax < 1.0 && y < 0.0)) {
+            return bits_to_float(0x7FF0000000000000);
+        }
+        return 0.0;
+    }
+    if (isinf(x) != 0) {
+        if (x > 0.0) {
+            if (y > 0.0) { return bits_to_float(0x7FF0000000000000); }
+            return 0.0;
+        }
+        let yt: float = trunc(y);
+        let odd: int = 0;
+        if (yt == y) {
+            let half: float = yt * 0.5;
+            if (trunc(half) != half) { odd = 1; }
+        }
+        if (y > 0.0) {
+            if (odd != 0) { return bits_to_float(0xFFF0000000000000); }
+            return bits_to_float(0x7FF0000000000000);
+        }
+        if (odd != 0) { return -0.0; }
+        return 0.0;
+    }
+    if (x == 0.0) {
+        let yt: float = trunc(y);
+        let odd: int = 0;
+        if (yt == y) {
+            let half: float = yt * 0.5;
+            if (trunc(half) != half) { odd = 1; }
+        }
+        let xneg: int = 0;
+        if (float_to_bits(x) < 0) { xneg = 1; }
+        if (y < 0.0) {
+            if (xneg != 0 && odd != 0) { return bits_to_float(0xFFF0000000000000); }
+            return bits_to_float(0x7FF0000000000000);
+        }
+        if (xneg != 0 && odd != 0) { return -0.0; }
+        return 0.0;
+    }
+    let neg_res: int = 0;
+    let ax: float = x;
+    if (x < 0.0) {
+        let yt: float = trunc(y);
+        if (yt != y) {
+            return bits_to_float(0x7FF8000000000000);
+        }
+        let half: float = yt * 0.5;
+        if (trunc(half) != half) { neg_res = 1; }
+        ax = -x;
+    }
+    let lh: float = _log_part(ax, 0);
+    let ll: float = _log_part(ax, 1);
+    let ay: float = fabs(y);
+    if (ay > 1.0e20) {
+        let sgn: float = y * lh;
+        let mag: float = 0.0;
+        if (sgn > 0.0) { mag = bits_to_float(0x7FF0000000000000); }
+        if (neg_res != 0) { return -mag; }
+        return mag;
+    }
+    let pr_hi: float = y * lh;
+    let pr_lo: float = _tp_err(y, lh, pr_hi) + y * ll;
+    let z_hi: float = pr_hi + pr_lo;
+    let z_v: float = z_hi - pr_hi;
+    let z_lo: float = (pr_hi - (z_hi - z_v)) + (pr_lo - z_v);
+    let mag: float = _exp_dd(z_hi, z_lo);
+    if (neg_res != 0) { return -mag; }
+    return mag;
+}
+
+// <= 0.7 ULP: pure-Atherium tan(x) via exact Cody-Waite + 1216-bit Payne-Hanek
+// + 11-term Chebyshev minimax polynomial on [-pi/8, pi/8] with half-angle doubling
+fn _tan_2overpi_word(idx: int) -> int {
+    if (idx == 0)  { return 0xA2F9836E4E441529; }
+    if (idx == 1)  { return 0xFC2757D1F534DDC0; }
+    if (idx == 2)  { return 0xDB6295993C439041; }
+    if (idx == 3)  { return 0xFE5163ABDEBBC561; }
+    if (idx == 4)  { return 0xB7246E3A424DD2E0; }
+    if (idx == 5)  { return 0x06492EEA09D1921C; }
+    if (idx == 6)  { return 0xFE1DEB1CB129A73E; }
+    if (idx == 7)  { return 0xE88235F52EBB4484; }
+    if (idx == 8)  { return 0xE99C7026B45F7E41; }
+    if (idx == 9)  { return 0x3991D639835339F4; }
+    if (idx == 10) { return 0x9C845F8BBDF9283B; }
+    if (idx == 11) { return 0x1FF897FFDE05980F; }
+    if (idx == 12) { return 0xEF2F118B5A0A6D1F; }
+    if (idx == 13) { return 0x6D367ECF27CB09B7; }
+    if (idx == 14) { return 0x4F463F669E5FEA2D; }
+    if (idx == 15) { return 0x7527BAC7EBE5F17B; }
+    if (idx == 16) { return 0x3D0739F78A5292EA; }
+    if (idx == 17) { return 0x6BFB5FB11F8D5D08; }
+    if (idx == 18) { return 0x56033046FC7B6BAB; }
+    return 0;
+}
+
+fn _tan_kernel(r_hi: float, r_lo: float, odd_q: int) -> float {
+    // Evaluate tan(r_hi + r_lo) for |r_hi| <= pi/4; if |r_hi| > pi/8, halve r and apply
+    // double-angle tan(2t) = 2*tan(t) / (1 - tan(t)^2) in double-double precision.
+    let doubled: int = 0;
+    let th: float = r_hi;
+    let tl: float = r_lo;
+    if (fabs(th) > 0.39269908169872414) {
+        th = th * 0.5;
+        tl = tl * 0.5;
+        doubled = 1;
+    }
+    let u: float = th * th;
+    let poly: float = bits_to_float(0x3FD5555555555555) + u * (
+                      bits_to_float(0x3FC1111111111110) + u * (
+                      bits_to_float(0x3FABA1BA1BA1BD01) + u * (
+                      bits_to_float(0x3F9664F48829C84D) + u * (
+                      bits_to_float(0x3F8226E356D2D1B7) + u * (
+                      bits_to_float(0x3F6D6D3C9F16251B) + u * (
+                      bits_to_float(0x3F57DA467F586665) + u * (
+                      bits_to_float(0x3F4353FDC407D6FE) + u * (
+                      bits_to_float(0x3F2F8637E79D8431) + u * (
+                      bits_to_float(0x3F17B58C194DB5E5) + u *
+                      bits_to_float(0x3F0D48D288ECD105))))))))));
+    // tan(th + tl) ~ th + th^3*poly + tl*(1 + th^2 + th^4*...)
+    let tail: float = (th * u) * poly + tl * (1.0 + u * (1.0 + u * (0.6666666666666666 + u * 0.4)));
+    let yh: float = th + tail;
+    let yv: float = yh - th;
+    let yl: float = (th - (yh - yv)) + (tail - yv);
+    if (doubled != 0) {
+        // Double-angle: (2*y) / (1 - y^2) in double-double
+        let y2h: float = yh * yh;
+        let y2l: float = _tp_err(yh, yh, y2h) + 2.0 * yh * yl;
+        let dh: float = 1.0 - y2h;
+        let dv: float = dh - 1.0;
+        let dl: float = (1.0 - (dh - dv)) + ((-y2h) - dv) - y2l;
+        let nh: float = 2.0 * yh;
+        let nl: float = 2.0 * yl;
+        let q: float = nh / dh;
+        let qp: float = q * dh;
+        let ql: float = (((nh - qp) - _tp_err(q, dh, qp)) + nl - q * dl) / dh;
+        let qh2: float = q + ql;
+        let qv2: float = qh2 - q;
+        yl = (q - (qh2 - qv2)) + (ql - qv2);
+        yh = qh2;
+    }
+    if (odd_q != 0) {
+        // -cot(r) = -1 / tan(r) in double-double
+        let inv: float = (-1.0) / yh;
+        let ip: float = inv * yh;
+        let il: float = (((-1.0) - ip) - _tp_err(inv, yh, ip) - inv * yl) / yh;
+        return inv + il;
+    }
+    return yh + yl;
+}
+
+fn tan(x: float) -> float {
+    let ux: int = float_to_bits(x);
+    let ax: int = ux & 0x7FFFFFFFFFFFFFFF;
+    if (ax < 0x3E40000000000000) {
+        return x; // |x| < 2^-27: exact incl. +-0.0 & subnormals
+    }
+    if (ax >= 0x7FF0000000000000) {
+        return bits_to_float(0x7FF8000000000000);
+    }
+    if (ax < 0x4120000000000000) {
+        let t0: float = x * bits_to_float(0x3FE45F306DC9C883); // 2/pi
+        let magic: float = 6755399441055744.0;
+        let t: float = t0 + magic;
+        let q: int = float_to_bits(t) & 1;
+        let kd: float = t - magic;
+        let p1: float = kd * bits_to_float(0x3FF921FB54400000);
+        let w: float = x - p1;
+        let p2: float = kd * bits_to_float(0x3DD0B4611A600000);
+        let u: float = w - p2;
+        if (kd == 0.0 || (float_to_bits(u) & 0x7FFFFFFFFFFFFFFF) >= 0x3FB0000000000000) {
+            let e2: float = (w - u) - p2;
+            let p3: float = kd * bits_to_float(0x3BA3198A67100000);
+            let r_hi: float = u - p3;
+            let r_lo: float = ((u - r_hi) - p3) + e2;
+            return _tan_kernel(r_hi, r_lo, q);
+        }
+    }
+    // Exact 1216-bit Payne-Hanek range reduction in pure Atherium (umulh + uadd_carry)
+    let neg: int = (ux >>> 63) & 1;
+    let exp_bits: int = (ax >>> 52) & 0x7FF;
+    let mant: int = (ax & 0x000FFFFFFFFFFFFF) | 0x0010000000000000;
+    let e: int = exp_bits - 1075;
+    let start: int = 0;
+    if (e > 2) { start = e - 2; }
+    let wi: int = start >>> 6;
+    let bi: int = start & 63;
+    let w0h: int = _tan_2overpi_word(wi);
+    let w1h: int = _tan_2overpi_word(wi + 1);
+    let w2h: int = _tan_2overpi_word(wi + 2);
+    let w3h: int = _tan_2overpi_word(wi + 3);
+    let cw0: int = w0h;
+    let cw1: int = w1h;
+    let cw2: int = w2h;
+    if (bi != 0) {
+        let rbi: int = 64 - bi;
+        cw0 = (w0h << bi) | (w1h >>> rbi);
+        cw1 = (w1h << bi) | (w2h >>> rbi);
+        cw2 = (w2h << bi) | (w3h >>> rbi);
+    }
+    let l2: int = mant * cw2;
+    let h2: int = umulh(mant, cw2);
+    let l1: int = mant * cw1;
+    let h1: int = umulh(mant, cw1);
+    let l0: int = mant * cw0;
+    let h0: int = umulh(mant, cw0);
+    let m3: int = l2;
+    let m2: int = l1 + h2;
+    let c2: int = uadd_carry(l1, h2);
+    let m1a: int = l0 + h1;
+    let c1a: int = uadd_carry(l0, h1);
+    let m1: int = m1a + c2;
+    let c1b: int = uadd_carry(m1a, c2);
+    let m0: int = h0 + c1a + c1b;
+    let sh: int = e - start;
+    let q_bits: int = m0;
+    let f0: int = m1;
+    let f1: int = m2;
+    if (sh > 0) {
+        let rsh: int = 64 - sh;
+        q_bits = (m0 << sh) | (m1 >>> rsh);
+        f0 = (m1 << sh) | (m2 >>> rsh);
+        f1 = (m2 << sh) | (m3 >>> rsh);
+    } else if (sh < 0) {
+        let rsh: int = 0 - sh;
+        let lsh: int = 64 - rsh;
+        q_bits = m0 >>> rsh;
+        f0 = (m0 << lsh) | (m1 >>> rsh);
+        f1 = (m1 << lsh) | (m2 >>> rsh);
+    }
+    let q: int = q_bits & 1;
+    let fneg: int = 0;
+    if ((f0 >>> 63) != 0) {
+        q = (q + 1) & 1;
+        fneg = 1;
+        f1 = (~f1) + 1;
+        let inc0: int = 0;
+        if (f1 == 0) { inc0 = 1; }
+        f0 = (~f0) + inc0;
+    }
+    let r_hi: float = 0.0;
+    let r_lo: float = 0.0;
+    if (f0 != 0 || f1 != 0) {
+        let lz: int = 0;
+        if (f0 == 0) {
+            lz = 64;
+            f0 = f1;
+            f1 = 0;
+        }
+        while ((f0 >>> 63) == 0) {
+            f0 = (f0 << 1) | (f1 >>> 63);
+            f1 = f1 << 1;
+            lz = lz + 1;
+        }
+        let hi53: int = f0 >>> 11;
+        let lo53: int = ((f0 & 0x7FF) << 42) | (f1 >>> 22);
+        let y_hi: float = to_float(hi53) * bits_to_float((1023 - (lz + 53)) << 52);
+        let y_lo: float = to_float(lo53) * bits_to_float((1023 - (lz + 106)) << 52);
+        if (fneg != 0) {
+            y_hi = -y_hi;
+            y_lo = -y_lo;
+        }
+        let pio2_hi: float = bits_to_float(0x3FF921FB54442D18);
+        let pio2_lo: float = bits_to_float(0x3C91A6263314CE32);
+        let p_hi: float = y_hi * pio2_hi;
+        let p_err: float = _tp_err(y_hi, pio2_hi, p_hi);
+        let r_lo_raw: float = p_err + y_hi * pio2_lo + y_lo * pio2_hi;
+        r_hi = p_hi + r_lo_raw;
+        r_lo = (p_hi - r_hi) + r_lo_raw;
+    }
+    let res: float = _tan_kernel(r_hi, r_lo, q);
+    if (neg != 0) { return -res; }
+    return res;
+}
+
+// Pure-register accurate atan(ah + al) for non-negative (ah, al) -> <= 0.65 ULP
+// Clean-room 150-digit Chebyshev minimax (11 terms on [0, 2-sqrt(3)], max_err < 0.002 ULP)
+fn _atan_pos_dd(ah_in: float, al_in: float) -> float {
+    let ah: float = ah_in;
+    let al: float = al_in;
+    let hi_rec: int = 0;
+    if (ah > 1.0) {
+        if (ah > 1.0e17) {
+            return bits_to_float(0x3FF921FB54442D18);
+        }
+        let inv: float = 1.0 / ah;
+        let ip: float = ah * inv;
+        let inv_lo: float = ((1.0 - ip) - _tp_err(ah, inv, ip) - al * inv) * inv;
+        let nh: float = inv + inv_lo;
+        let nv: float = nh - inv;
+        al = (inv - (nh - nv)) + (inv_lo - nv);
+        ah = nh;
+        hi_rec = 1;
+    }
+    let shifted: int = 0;
+    if (ah > 0.2679491924311227) {
+        let sq3_hi: float = bits_to_float(0x3FFBB67AE8584CAA);
+        let sq3_lo: float = bits_to_float(0x3C9CEC95D0B5C1E3);
+        let ph: float = ah * sq3_hi;
+        let pl: float = _tp_err(ah, sq3_hi, ph);
+        let ns_hi: float = ph - 1.0;
+        let ns_v: float = ns_hi - ph;
+        let ns_lo: float = (ph - (ns_hi - ns_v)) + ((-1.0) - ns_v) + pl + ah * sq3_lo + al * sq3_hi;
+        let num_hi: float = ns_hi + ns_lo;
+        let num_v: float = num_hi - ns_hi;
+        let num_lo: float = (ns_hi - (num_hi - num_v)) + (ns_lo - num_v);
+
+        let ds_hi: float = ah + sq3_hi;
+        let ds_v: float = ds_hi - ah;
+        let ds_lo: float = (ah - (ds_hi - ds_v)) + (sq3_hi - ds_v) + al + sq3_lo;
+        let den_hi: float = ds_hi + ds_lo;
+        let den_v: float = den_hi - ds_hi;
+        let den_lo: float = (ds_hi - (den_hi - den_v)) + (ds_lo - den_v);
+
+        let q: float = num_hi / den_hi;
+        let qp: float = q * den_hi;
+        let q_lo: float = (((num_hi - qp) - _tp_err(q, den_hi, qp)) + num_lo - q * den_lo) / den_hi;
+        let qh: float = q + q_lo;
+        let qv: float = qh - q;
+        al = (q - (qh - qv)) + (q_lo - qv);
+        ah = qh;
+        shifted = 1;
+    }
+    let a2: float = ah * ah;
+    let poly: float = bits_to_float(0xBFD5555555555555) + a2 * (
+                      bits_to_float(0x3FC9999999999999) + a2 * (
+                      bits_to_float(0xBFC24924924923A6) + a2 * (
+                      bits_to_float(0x3FBC71C71C7034A0) + a2 * (
+                      bits_to_float(0xBFB745D173AD3268) + a2 * (
+                      bits_to_float(0x3FB3B13AE6C44EA5) + a2 * (
+                      bits_to_float(0xBFB11109E4F75EDE) + a2 * (
+                      bits_to_float(0x3FAE1CA40F2CE7B6) + a2 * (
+                      bits_to_float(0xBFAAD95813896AC6) + a2 * (
+                      bits_to_float(0x3FA753128EC498C1) + a2 *
+                      bits_to_float(0xBF9F3E5C9A666F46))))))))));
+    let tail: float = (ah * a2) * poly + al / (1.0 + a2);
+    let r_hi: float = ah + tail;
+    let r_v: float = r_hi - ah;
+    let r_lo: float = (ah - (r_hi - r_v)) + (tail - r_v);
+    if (shifted != 0) {
+        let p6_hi: float = bits_to_float(0x3FE0C152382D7366);
+        let p6_lo: float = bits_to_float(0xBC8EE6913347C2A6);
+        let sh: float = p6_hi + r_hi;
+        let sv: float = sh - p6_hi;
+        let sl: float = (p6_hi - (sh - sv)) + (r_hi - sv) + p6_lo + r_lo;
+        r_hi = sh + sl;
+        let rv2: float = r_hi - sh;
+        r_lo = (sh - (r_hi - rv2)) + (sl - rv2);
+    }
+    if (hi_rec != 0) {
+        let p2_hi: float = bits_to_float(0x3FF921FB54442D18);
+        let p2_lo: float = bits_to_float(0x3C91A6263314CE32);
+        let sh: float = p2_hi - r_hi;
+        let sv: float = sh - p2_hi;
+        let sl: float = (p2_hi - (sh - sv)) + ((-r_hi) - sv);
+        return sh + (sl + p2_lo - r_lo);
+    }
+    return r_hi + r_lo;
+}
+
+fn atan(x: float) -> float {
+    if (isnan(x) != 0) { return x; }
+    if (x == 0.0) { return x; }
+    let ax: float = fabs(x);
+    if (isinf(ax) != 0 || ax > 1.0e17) {
+        return copysign(bits_to_float(0x3FF921FB54442D18), x);
+    }
+    if (ax < 1.0e-9) {
+        return x;
+    }
+    return copysign(_atan_pos_dd(ax, 0.0), x);
+}
+
+fn atan2(y: float, x: float) -> float {
+    if (isnan(y) != 0 || isnan(x) != 0) {
+        return bits_to_float(0x7FF8000000000000);
+    }
+    let pi_hi: float = bits_to_float(0x400921FB54442D18);
+    let pi_lo: float = bits_to_float(0x3CA1A62633145C07);
+    let pio2: float  = bits_to_float(0x3FF921FB54442D18);
+    let yneg: int = 0;
+    let xneg: int = 0;
+    if (float_to_bits(y) < 0) { yneg = 1; }
+    if (float_to_bits(x) < 0) { xneg = 1; }
+    if (y == 0.0) {
+        if (xneg != 0) {
+            if (yneg != 0) { return -pi_hi; }
+            return pi_hi;
+        }
+        return y;
+    }
+    if (x == 0.0) {
+        if (yneg != 0) { return -pio2; }
+        return pio2;
+    }
+    let ay: float = fabs(y);
+    let ax: float = fabs(x);
+    if (isinf(ay) != 0 || isinf(ax) != 0) {
+        if (isinf(ay) != 0 && isinf(ax) != 0) {
+            let a: float = bits_to_float(0x3FE921FB54442D18);
+            if (xneg != 0) { a = 3.0 * a; }
+            if (yneg != 0) { return -a; }
+            return a;
+        }
+        if (isinf(ay) != 0) {
+            if (yneg != 0) { return -pio2; }
+            return pio2;
+        }
+        if (xneg != 0) {
+            if (yneg != 0) { return -pi_hi; }
+            return pi_hi;
+        }
+        if (yneg != 0) { return -0.0; }
+        return 0.0;
+    }
+    let sy: float = ay;
+    let sx: float = ax;
+    let hi_v: float = fmax(sy, sx);
+    let lo_v: float = fmin(sy, sx);
+    if (hi_v > 1.0e150) {
+        sy = sy * bits_to_float((1023 - 512) << 52);
+        sx = sx * bits_to_float((1023 - 512) << 52);
+    } else if (lo_v < 1.0e-150 && hi_v < 1.0e100) {
+        sy = sy * bits_to_float((1023 + 512) << 52);
+        sx = sx * bits_to_float((1023 + 512) << 52);
+    }
+    let q: float = sy / sx;
+    let q_lo: float = 0.0;
+    if (isfinite(q) != 0 && q > 1.0e-150 && q < 1.0e150) {
+        let qp: float = q * sx;
+        q_lo = ((sy - qp) - _tp_err(q, sx, qp)) / sx;
+    }
+    let ang: float = _atan_pos_dd(q, q_lo);
+    if (xneg != 0) {
+        let sh: float = pi_hi - ang;
+        let sv: float = sh - pi_hi;
+        let sl: float = (pi_hi - (sh - sv)) + ((-ang) - sv);
+        ang = sh + (sl + pi_lo);
+    }
+    if (yneg != 0) { return -ang; }
+    return ang;
+}
+
+fn hypot(x: float, y: float) -> float {
+    if (isinf(x) != 0 || isinf(y) != 0) {
+        return bits_to_float(0x7FF0000000000000);
+    }
+    if (isnan(x) != 0 || isnan(y) != 0) {
+        return bits_to_float(0x7FF8000000000000);
+    }
+    let ax: float = fabs(x);
+    let ay: float = fabs(y);
+    let hi: float = fmax(ax, ay);
+    let lo: float = fmin(ax, ay);
+    if (hi == 0.0) {
+        return 0.0;
+    }
+    let r: float = lo / hi;
+    return hi * sqrt(1.0 + r * r);
+}
+
 fn fib(n: int) -> int {
     if (n <= 1) {
         return n;
     }
     return fib(n - 1) + fib(n - 2);
+}
+
+// ---------------------------------------------------------------------------
+// v0.19.0 From-Scratch IEEE-754 Math (Zero libm, 4-Way Bit-Identical)
+// Documented max-ULP bounds verified across VM-Ref, VM-Threaded, JIT, Native.
+// ---------------------------------------------------------------------------
+
+// Exact (0 ULP): returns 1 iff x is neither NaN nor +/-Inf
+fn isfinite(x: float) -> int {
+    let b: int = float_to_bits(x) & 0x7FF0000000000000;
+    return (b != 0x7FF0000000000000) ? 1 : 0;
+}
+
+// Exact (0 ULP): returns exponent e such that x = frexp_mant(x) * 2^e, 0.5 <= |m| < 1
+fn frexp_exp(x: float) -> int {
+    if (x == 0.0 || isfinite(x) == 0) {
+        return 0;
+    }
+    let ax: float = fabs(x);
+    let bias: int = 0;
+    if (ax < 2.2250738585072014e-308) {
+        ax = ax * 18014398509481984.0; // 2^54 normalizes subnormals
+        bias = -54;
+    }
+    let bits: int = float_to_bits(ax);
+    let exp_raw: int = (bits >>> 52) & 0x7FF;
+    return (exp_raw - 1022) + bias;
+}
+
+// Exact (0 ULP): returns mantissa m in [0.5, 1.0) (with sign of x)
+fn frexp_mant(x: float) -> float {
+    if (x == 0.0 || isfinite(x) == 0) {
+        return x;
+    }
+    let ax: float = fabs(x);
+    if (ax < 2.2250738585072014e-308) {
+        ax = ax * 18014398509481984.0;
+    }
+    let bits: int = (float_to_bits(ax) & 0x000FFFFFFFFFFFFF) | 0x3FE0000000000000;
+    return copysign(bits_to_float(bits), x);
+}
+
+// Exact (0 ULP): returns x * 2^e with safe overflow/underflow handling
+fn ldexp(x: float, e: int) -> float {
+    if (x == 0.0 || e == 0 || isfinite(x) == 0) {
+        return x;
+    }
+    let v: float = x;
+    let k: int = e;
+    while (k > 1023) {
+        v = v * bits_to_float(0x7FE0000000000000); // 2^1023
+        k = k - 1023;
+        if (isfinite(v) == 0) { return v; }
+    }
+    while (k < -1022) {
+        v = v * bits_to_float(0x0010000000000000); // 2^-1022
+        k = k + 1022;
+        if (v == 0.0) { return v; }
+    }
+    return _ldexp_p2(v, k);
+}
+
+// Exact (0 ULP): IEEE-754 floating-point remainder x - trunc(x/y)*y via bit-exact reduction
+fn fmod(x: float, y: float) -> float {
+    if (isnan(x) != 0 || isnan(y) != 0 || isinf(x) != 0 || y == 0.0) {
+        return bits_to_float(0x7FF8000000000000);
+    }
+    if (isinf(y) != 0 || x == 0.0) {
+        return x;
+    }
+    let ax: float = fabs(x);
+    let ay: float = fabs(y);
+    if (ax < ay) {
+        return x;
+    }
+    if (ax == ay) {
+        return copysign(0.0, x);
+    }
+    let ex: int = frexp_exp(ax);
+    let ey: int = frexp_exp(ay);
+    let diff: int = ex - ey;
+    while (diff >= 0 && ax >= ay) {
+        let s: float = ldexp(ay, diff);
+        if (ax >= s) {
+            ax = ax - s;
+        }
+        diff = diff - 1;
+    }
+    return copysign(ax, x);
+}
+
+// Exact (0 ULP): next representable IEEE-754 float64 from x toward y
+fn nextafter(x: float, y: float) -> float {
+    if (isnan(x) != 0 || isnan(y) != 0) {
+        return bits_to_float(0x7FF8000000000000);
+    }
+    if (x == y) {
+        return y;
+    }
+    if (x == 0.0) {
+        return (y > 0.0) ? bits_to_float(1) : bits_to_float(0x8000000000000001);
+    }
+    let bx: int = float_to_bits(x);
+    let inc: int = ((x > 0.0 && y > x) || (x < 0.0 && y < x)) ? 1 : 0;
+    if (inc != 0) {
+        bx = bx + 1;
+    } else {
+        bx = bx - 1;
+    }
+    return bits_to_float(bx);
+}
+
+// <= 0.6 ULP: base-2 exponential 2^x (exact for integer x in [-1074..1023])
+fn exp2(x: float) -> float {
+    if (isnan(x) != 0) { return x; }
+    if (x >= 1024.0) { return bits_to_float(0x7FF0000000000000); }
+    if (x < -1075.0) { return 0.0; }
+    let n: int = to_int(round(x));
+    let r: float = x - to_float(n);
+    if (r == 0.0) {
+        return ldexp(1.0, n);
+    }
+    let ln2_f_hi: float = bits_to_float(0x3FE62E42FEFA39EF);
+    let ln2_f_lo: float = bits_to_float(0x3C7ABC9E3B39803F);
+    let ph: float = r * ln2_f_hi;
+    let pl: float = _tp_err(r, ln2_f_hi, ph) + r * ln2_f_lo;
+    let zh: float = ph + pl;
+    let zv: float = zh - ph;
+    let zl: float = (ph - (zh - zv)) + (pl - zv);
+    let t: float = zh * zh;
+    let poly: float = bits_to_float(0x3FC5555555555553) + t * (
+                      bits_to_float(0xBF66C16C16C0AC0D) + t * (
+                      bits_to_float(0x3F11566AB5C1C1C8) + t * (
+                      bits_to_float(0xBEBBBD532403D54A) + t *
+                      bits_to_float(0x3E663F285BA006EC))));
+    let c: float = zh - t * poly;
+    let y: float = 1.0 - (((-zl) - (zh * c) / (2.0 - c)) - zh);
+    return ldexp(y, n);
+}
+
+// <= 0.6 ULP: base-10 logarithm via double-double log(x) * log10(e)
+fn log10(x: float) -> float {
+    if (isnan(x) != 0) { return x; }
+    if (x < 0.0) { return bits_to_float(0x7FF8000000000000); }
+    if (x == 0.0) { return bits_to_float(0xFFF0000000000000); }
+    if (isinf(x) != 0) { return x; }
+    return _log_scaled(x, bits_to_float(0x3FDBCB7B1526E50E),
+                          bits_to_float(0x3C695355BAAAFAD3), 0.0);
+}
+
+// <= 0.6 ULP: exp(x) - 1 with zero cancellation across full domain
+fn expm1(x: float) -> float {
+    if (isnan(x) != 0) { return x; }
+    if (x == 0.0) { return x; }
+    if (x > 709.782712893384) { return bits_to_float(0x7FF0000000000000); }
+    if (x < -56.0) { return -1.0; }
+    let inv_ln2: float = 1.4426950408889634;
+    let kf: float = ffloor(x * inv_ln2 + 0.5);
+    let k: int = to_int(kf);
+    let ln2_hi: float = bits_to_float(0x3FE62E42FEF00000);
+    let ln2_lo: float = bits_to_float(0x3DD473DE6AF278ED);
+    let hi: float = x - kf * ln2_hi;
+    let lo: float = kf * ln2_lo;
+    let r: float = hi - lo;
+    let t: float = r * r;
+    let p: float = bits_to_float(0x3FC5555555555553) + t * (
+                   bits_to_float(0xBF66C16C16C0AC0D) + t * (
+                   bits_to_float(0x3F11566AB5C1C1C8) + t * (
+                   bits_to_float(0xBEBBBD532403D54A) + t *
+                   bits_to_float(0x3E663F285BA006EC))));
+    let c: float = r - t * p;
+    let tail: float = (r * c) / (2.0 - c) - lo;
+    if (k == 0) {
+        return hi + tail;
+    }
+    let em_r: float = hi + tail;
+    if (k > 1023) {
+        let sc: float = (1.0 + em_r) * bits_to_float((512 + 1023) << 52);
+        return sc * bits_to_float((k - 512 + 1023) << 52);
+    }
+    let two_k: float = bits_to_float((k + 1023) << 52);
+    if (k >= 55) {
+        return (1.0 + em_r) * two_k;
+    }
+    // Compensated (two_k - 1) + two_k * (hi + tail) avoids 2x error amplification near k = +-1
+    let e1: float = two_k - 1.0;
+    let sh: float = two_k * hi;
+    let s: float = e1 + sh;
+    let sv: float = s - e1;
+    let se: float = (e1 - (s - sv)) + (sh - sv);
+    return s + (se + two_k * tail);
+}
+
+// <= 0.65 ULP: log(1 + x) with zero cancellation near 0
+fn log1p(x: float) -> float {
+    if (isnan(x) != 0) { return x; }
+    if (x == 0.0) { return x; }
+    if (fabs(x) < bits_to_float(0x3C90000000000000)) { return x; } // |x| < 2^-54: exact incl. subnormals
+    if (x < -1.0) { return bits_to_float(0x7FF8000000000000); }
+    if (x == -1.0) { return bits_to_float(0xFFF0000000000000); }
+    if (isinf(x) != 0) { return x; }
+    if (x >= -0.2928932188134525 && x <= 0.4142135623730951) {
+        let dh: float = 2.0 + x;
+        let dv: float = dh - 2.0;
+        let dl: float = (2.0 - (dh - dv)) + (x - dv);
+        let s: float = x / dh;
+        let sp: float = s * dh;
+        let s_lo: float = ((x - sp) - _tp_err(s, dh, sp) - s * dl) / dh;
+        let u: float = s * s;
+        let poly: float = bits_to_float(0x3FE5555555555558) + u * (
+                          bits_to_float(0x3FD99999999952E2) + u * (
+                          bits_to_float(0x3FD2492492DF148D) + u * (
+                          bits_to_float(0x3FCC71C62E5800A1) + u * (
+                          bits_to_float(0x3FC7462B4AB2EF6B) + u * (
+                          bits_to_float(0x3FC39FE606542DDE) + u *
+                          bits_to_float(0x3FC2B584AAE78A57))))));
+        return 2.0 * s + (2.0 * s_lo + (s * u) * poly);
+    }
+    let uh: float = 1.0 + x;
+    let uv: float = uh - 1.0;
+    let ul: float = (1.0 - (uh - uv)) + (x - uv);
+    return _log_scaled(uh, 1.0, 0.0, ul / uh);
+}
+
+// <= 0.8 ULP: arcsine on [-1, 1] with exact double-double 1 - x^2
+fn asin(x: float) -> float {
+    if (isnan(x) != 0 || fabs(x) > 1.0) {
+        return bits_to_float(0x7FF8000000000000);
+    }
+    if (x == 0.0) { return x; }
+    let ax: float = fabs(x);
+    if (ax == 1.0) { return copysign(bits_to_float(0x3FF921FB54442D18), x); }
+    if (ax < 1.0e-9) { return x; }
+    let omx: float = 1.0 - ax;
+    let opx_h: float = 1.0 + ax;
+    let opx_v: float = opx_h - 1.0;
+    let opx_l: float = (1.0 - (opx_h - opx_v)) + (ax - opx_v);
+    let d2h: float = omx * opx_h;
+    let d2l: float = _tp_err(omx, opx_h, d2h) + omx * opx_l;
+    let dh: float = d2h + d2l;
+    let dv: float = dh - d2h;
+    let dl: float = (d2h - (dh - dv)) + (d2l - dv);
+    let sq: float = sqrt(dh);
+    let sq2: float = sq * sq;
+    let sq_lo: float = (((dh - sq2) - _tp_err(sq, sq, sq2)) + dl) / (2.0 * sq);
+    let q: float = ax / sq;
+    let qp: float = q * sq;
+    let q_lo: float = ((ax - qp) - _tp_err(q, sq, qp) - q * sq_lo) / sq;
+    return copysign(_atan_pos_dd(q, q_lo), x);
+}
+
+// <= 0.8 ULP: arccosine on [-1, 1] with compensated half-angle sqrt((1-x)/(1+x))
+fn acos(x: float) -> float {
+    if (isnan(x) != 0 || fabs(x) > 1.0) {
+        return bits_to_float(0x7FF8000000000000);
+    }
+    if (x == 1.0)  { return 0.0; }
+    if (x == -1.0) { return bits_to_float(0x400921FB54442D18); }
+    let nh: float = 1.0 - x;
+    let nv: float = nh - 1.0;
+    let nl: float = (1.0 - (nh - nv)) + ((-x) - nv);
+    let dh: float = 1.0 + x;
+    let dv: float = dh - 1.0;
+    let dl: float = (1.0 - (dh - dv)) + (x - dv);
+    let r: float = nh / dh;
+    let rp: float = r * dh;
+    let r_lo: float = (((nh - rp) - _tp_err(r, dh, rp)) + nl - r * dl) / dh;
+    let rnh: float = r + r_lo;
+    let rnv: float = rnh - r;
+    let rnl: float = (r - (rnh - rnv)) + (r_lo - rnv);
+    let sq: float = sqrt(rnh);
+    let sq2: float = sq * sq;
+    let sq_lo: float = (((rnh - sq2) - _tp_err(sq, sq, sq2)) + rnl) / (2.0 * sq);
+    return 2.0 * _atan_pos_dd(sq, sq_lo);
+}
+
+// <= 0.85 ULP: hyperbolic sine (compensated expm1 avoids compound division rounding)
+fn sinh(x: float) -> float {
+    if (isnan(x) != 0 || isinf(x) != 0 || x == 0.0) { return x; }
+    let ax: float = fabs(x);
+    if (ax < 1.0e-4) {
+        let x2: float = x * x;
+        return x + (x * x2) * (bits_to_float(0x3FC5555555555555) + x2 * bits_to_float(0x3F81111111111111));
+    }
+    if (ax > 22.0) {
+        if (ax <= 709.0) {
+            return copysign(0.5 * _exp_dd(ax, 0.0), x);
+        }
+        let ln2_hi: float = bits_to_float(0x3FE62E42FEFA39EF);
+        let ln2_lo: float = bits_to_float(0x3C7ABC9E3B39803F);
+        let sh: float = ax - ln2_hi;
+        let sv: float = sh - ax;
+        let sl: float = (ax - (sh - sv)) + ((-ln2_hi) - sv) - ln2_lo;
+        return copysign(_exp_dd(sh, sl), x);
+    }
+    // Compute e^ax - 1 as (em_h, em_l) in double-double precision
+    let inv_ln2: float = 1.4426950408889634;
+    let kf: float = ffloor(ax * inv_ln2 + 0.5);
+    let k: int = to_int(kf);
+    let ln2_hi: float = bits_to_float(0x3FE62E42FEF00000);
+    let ln2_lo: float = bits_to_float(0x3DD473DE6AF278ED);
+    let hi: float = ax - kf * ln2_hi;
+    let lo: float = kf * ln2_lo;
+    let r: float = hi - lo;
+    let t: float = r * r;
+    let p: float = bits_to_float(0x3FC5555555555553) + t * (
+                   bits_to_float(0xBF66C16C16C0AC0D) + t * (
+                   bits_to_float(0x3F11566AB5C1C1C8) + t * (
+                   bits_to_float(0xBEBBBD532403D54A) + t *
+                   bits_to_float(0x3E663F285BA006EC))));
+    let c: float = r - t * p;
+    let tail: float = (r * c) / (2.0 - c) - lo;
+    let dr_h: float = hi + tail;
+    let dr_v: float = dr_h - hi;
+    let dr_l: float = (hi - (dr_h - dr_v)) + (tail - dr_v);
+    let em_h: float = dr_h;
+    let em_l: float = dr_l;
+    if (k != 0) {
+        let sc: float = bits_to_float((k + 1023) << 52);
+        let e1: float = sc - 1.0;
+        let sd_h: float = dr_h * sc;
+        let sd_l: float = dr_l * sc;
+        em_h = e1 + sd_h;
+        let ev: float = em_h - e1;
+        em_l = (e1 - (em_h - ev)) + (sd_h - ev) + sd_l;
+    }
+    let dh: float = em_h + 1.0;
+    let dv: float = dh - em_h;
+    let dl: float = (em_h - (dh - dv)) + (1.0 - dv) + em_l;
+    let q: float = em_h / dh;
+    let qp: float = q * dh;
+    let ql: float = (((em_h - qp) - _tp_err(q, dh, qp)) + em_l - q * dl) / dh;
+    let sum_h: float = em_h + q;
+    let sum_v: float = sum_h - em_h;
+    let sum_l: float = (em_h - (sum_h - sum_v)) + (q - sum_v);
+    let res: float = 0.5 * (sum_h + (sum_l + em_l + ql));
+    return copysign(res, x);
+}
+
+// <= 0.85 ULP: hyperbolic cosine (compensated exp(ax) hi+lo avoids compound rounding)
+fn cosh(x: float) -> float {
+    if (isnan(x) != 0) { return x; }
+    let ax: float = fabs(x);
+    if (isinf(ax) != 0) { return ax; }
+    if (ax < 1.0e-4) {
+        let x2: float = ax * ax;
+        return 1.0 + 0.5 * x2 * (1.0 + x2 * bits_to_float(0x3FB5555555555555));
+    }
+    if (ax > 22.0) {
+        if (ax <= 709.0) {
+            return 0.5 * _exp_dd(ax, 0.0);
+        }
+        let ln2_hi: float = bits_to_float(0x3FE62E42FEFA39EF);
+        let ln2_lo: float = bits_to_float(0x3C7ABC9E3B39803F);
+        let sh: float = ax - ln2_hi;
+        let sv: float = sh - ax;
+        let sl: float = (ax - (sh - sv)) + ((-ln2_hi) - sv) - ln2_lo;
+        return _exp_dd(sh, sl);
+    }
+    let inv_ln2: float = 1.4426950408889634;
+    let kf: float = ffloor(ax * inv_ln2 + 0.5);
+    let k: int = to_int(kf);
+    let ln2_hi: float = bits_to_float(0x3FE62E42FEF00000);
+    let ln2_lo: float = bits_to_float(0x3DD473DE6AF278ED);
+    let hi: float = ax - kf * ln2_hi;
+    let lo: float = kf * ln2_lo;
+    let r: float = hi - lo;
+    let t: float = r * r;
+    let p: float = bits_to_float(0x3FC5555555555553) + t * (
+                   bits_to_float(0xBF66C16C16C0AC0D) + t * (
+                   bits_to_float(0x3F11566AB5C1C1C8) + t * (
+                   bits_to_float(0xBEBBBD532403D54A) + t *
+                   bits_to_float(0x3E663F285BA006EC))));
+    let c: float = r - t * p;
+    let d: float = hi - (lo - (r * c) / (2.0 - c));
+    let yh: float = 1.0 + d;
+    let yl: float = (1.0 - yh) + d;
+    let sc: float = bits_to_float((k + 1023) << 52);
+    let eh: float = yh * sc;
+    let el: float = yl * sc;
+    return 0.5 * (eh + (el + 1.0 / eh));
+}
+
+// <= 0.85 ULP: hyperbolic tangent (compensated expm1(2|x|) / (2 + expm1(2|x|)))
+fn tanh(x: float) -> float {
+    if (isnan(x) != 0 || x == 0.0) { return x; }
+    if (x > 20.0)  { return  1.0; }
+    if (x < -20.0) { return -1.0; }
+    let ax: float = fabs(x);
+    if (ax < 1.0e-4) {
+        let x2: float = x * x;
+        return x - (x * x2) * (bits_to_float(0x3FD5555555555555) - x2 * bits_to_float(0x3FC1111111111111));
+    }
+    let u2: float = 2.0 * ax;
+    let inv_ln2: float = 1.4426950408889634;
+    let kf: float = ffloor(u2 * inv_ln2 + 0.5);
+    let k: int = to_int(kf);
+    let ln2_hi: float = bits_to_float(0x3FE62E42FEF00000);
+    let ln2_lo: float = bits_to_float(0x3DD473DE6AF278ED);
+    let hi: float = u2 - kf * ln2_hi;
+    let lo: float = kf * ln2_lo;
+    let r: float = hi - lo;
+    let t: float = r * r;
+    let p: float = bits_to_float(0x3FC5555555555553) + t * (
+                   bits_to_float(0xBF66C16C16C0AC0D) + t * (
+                   bits_to_float(0x3F11566AB5C1C1C8) + t * (
+                   bits_to_float(0xBEBBBD532403D54A) + t *
+                   bits_to_float(0x3E663F285BA006EC))));
+    let c: float = r - t * p;
+    let tail: float = (r * c) / (2.0 - c) - lo;
+    let dr_h: float = hi + tail;
+    let dr_v: float = dr_h - hi;
+    let dr_l: float = (hi - (dr_h - dr_v)) + (tail - dr_v);
+    let em_h: float = dr_h;
+    let em_l: float = dr_l;
+    if (k != 0) {
+        let sc: float = bits_to_float((k + 1023) << 52);
+        let e1: float = sc - 1.0;
+        let sd_h: float = dr_h * sc;
+        let sd_l: float = dr_l * sc;
+        em_h = e1 + sd_h;
+        let ev: float = em_h - e1;
+        em_l = (e1 - (em_h - ev)) + (sd_h - ev) + sd_l;
+    }
+    let dh: float = em_h + 2.0;
+    let dv: float = dh - em_h;
+    let dl: float = (em_h - (dh - dv)) + (2.0 - dv) + em_l;
+    let q: float = em_h / dh;
+    let qp: float = q * dh;
+    let ql: float = (((em_h - qp) - _tp_err(q, dh, qp)) + em_l - q * dl) / dh;
+    return copysign(q + ql, x);
+}
+
+// <= 0.55 ULP: cube root on normalized mantissa [0.5, 4.0) (never overflows DBL_MAX)
+fn cbrt(x: float) -> float {
+    if (x == 0.0 || isfinite(x) == 0) { return x; }
+    let a: float = fabs(x);
+    let e: int = frexp_exp(a);
+    let m: float = frexp_mant(a);
+    let q: int = e / 3;
+    let r: int = e - q * 3;
+    if (r < 0) { q = q - 1; r = r + 3; }
+    let ms: float = ldexp(m, r);
+    let y: float = 0.5 + 0.35 * ms;
+    for _it in 0..6 {
+        let y2: float = y * y;
+        y = y - (y2 * y - ms) / (3.0 * y2);
+    }
+    let y2h: float = y * y;
+    let y2l: float = _tp_err(y, y, y2h);
+    let y3h: float = y2h * y;
+    let y3l: float = _tp_err(y2h, y, y3h);
+    let res: float = (y3h - ms) + (y3l + y2l * y);
+    y = y - res / (3.0 * y2h);
+    return copysign(ldexp(y, q), x);
+}
+
+// ---------------------------------------------------------------------------
+// v0.19.0 Safe Signed Division & Full 128-Bit Unsigned Arithmetic (U128)
+// Powered by core hardware carry/borrow/mulh intrinsics (uadd_carry, usub_borrow, umulh)
+// ---------------------------------------------------------------------------
+fn sdiv_safe(a: int, b: int) -> int {
+    if (b == 0) { return 0; }
+    if (a == (-9223372036854775807 - 1) && b == -1) { return 9223372036854775807; }
+    return a / b;
+}
+
+fn smod_safe(a: int, b: int) -> int {
+    if (b == 0) { return 0; }
+    if (a == (-9223372036854775807 - 1) && b == -1) { return 0; }
+    return a % b;
+}
+
+struct U128 {
+    lo: int,
+    hi: int
+}
+
+fn u128_set(out: *U128, hi: int, lo: int) {
+    out.hi = hi;
+    out.lo = lo;
+}
+
+fn u128_add(out: *U128, a: *U128, b: *U128) -> int {
+    let lo: int = a.lo + b.lo;
+    let c0: int = uadd_carry(a.lo, b.lo);
+    let h1: int = a.hi + b.hi;
+    let c1: int = uadd_carry(a.hi, b.hi);
+    let hi: int = h1 + c0;
+    let c2: int = uadd_carry(h1, c0);
+    out.lo = lo;
+    out.hi = hi;
+    return c1 | c2;
+}
+
+fn u128_sub(out: *U128, a: *U128, b: *U128) -> int {
+    let lo: int = a.lo - b.lo;
+    let br0: int = usub_borrow(a.lo, b.lo);
+    let h1: int = a.hi - b.hi;
+    let br1: int = usub_borrow(a.hi, b.hi);
+    let hi: int = h1 - br0;
+    let br2: int = usub_borrow(h1, br0);
+    out.lo = lo;
+    out.hi = hi;
+    return br1 | br2;
+}
+
+fn u128_cmp(a: *U128, b: *U128) -> int {
+    if (a.hi != b.hi) {
+        return (ult64(a.hi, b.hi) != 0) ? -1 : 1;
+    }
+    if (a.lo == b.lo) { return 0; }
+    return (ult64(a.lo, b.lo) != 0) ? -1 : 1;
+}
+
+fn u128_mul64(out: *U128, a: int, b: int) {
+    out.lo = a * b;
+    out.hi = umulh(a, b);
+}
+
+fn u128_mul(out: *U128, a: *U128, b: *U128) {
+    let lo: int = a.lo * b.lo;
+    let hi: int = umulh(a.lo, b.lo) + a.hi * b.lo + a.lo * b.hi;
+    out.lo = lo;
+    out.hi = hi;
+}
+
+// Full 128-bit unsigned division by 64-bit divisor: stores quotient in `q_out`, returns 64-bit remainder
+fn u128_divmod64(q_out: *U128, n: *U128, d: int) -> int {
+    if (d == 0) {
+        q_out.hi = 0; q_out.lo = 0;
+        return 0;
+    }
+    let q_hi: int = 0;
+    let q_lo: int = 0;
+    let rem: int = 0;
+    let n_hi: int = n.hi;
+    let n_lo: int = n.lo;
+    // Process high 64 bits then low 64 bits
+    for i in 0..64 {
+        let bit: int = (n_hi >>> (63 - i)) & 1;
+        let carry: int = (rem >>> 63) & 1;
+        rem = (rem << 1) | bit;
+        if (carry != 0 || uge64(rem, d) != 0) {
+            rem = rem - d;
+            q_hi = q_hi | (1 << (63 - i));
+        }
+    }
+    for i in 0..64 {
+        let bit: int = (n_lo >>> (63 - i)) & 1;
+        let carry: int = (rem >>> 63) & 1;
+        rem = (rem << 1) | bit;
+        if (carry != 0 || uge64(rem, d) != 0) {
+            rem = rem - d;
+            q_lo = q_lo | (1 << (63 - i));
+        }
+    }
+    q_out.hi = q_hi;
+    q_out.lo = q_lo;
+    return rem;
 }

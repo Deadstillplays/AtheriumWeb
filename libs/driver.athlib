@@ -1,0 +1,525 @@
+// driver.athlib — Universal Custom Hardware & Firmware Driver Primitives (v0.13.0)
+// Pure Atherium library (zero external C dependencies) for writing drivers
+// targeting arbitrary or unknown hardware specifications:
+//   - MMIO register banks with memory-ordering fences, bitfield ops & polling
+//   - Lock-free DMA descriptor rings with doorbell signaling
+//   - Linux _IOC(dir, type, nr, size) command builders + sys_ioctl wrapper
+//   - Big-endian / little-endian firmware & packet cursor helpers
+
+const DRV_ENDIAN_LE = 0;
+const DRV_ENDIAN_BE = 1;
+
+// Linux generic ioctl direction bits (x86-64 & ARM64 compatible)
+const IOC_NONE  = 0;
+const IOC_WRITE = 1;
+const IOC_READ  = 2;
+const IOC_RW    = 3;
+
+fn drv_ioc(dir: int, typ: int, nr: int, size: int) -> int {
+    return ((dir & 3) << 30) | ((size & 16383) << 16) | ((typ & 255) << 8) | (nr & 255);
+}
+
+fn drv_ioc_none(typ: int, nr: int) -> int { return drv_ioc(IOC_NONE, typ, nr, 0); }
+fn drv_ioc_read(typ: int, nr: int, size: int) -> int { return drv_ioc(IOC_READ, typ, nr, size); }
+fn drv_ioc_write(typ: int, nr: int, size: int) -> int { return drv_ioc(IOC_WRITE, typ, nr, size); }
+fn drv_ioc_rw(typ: int, nr: int, size: int) -> int { return drv_ioc(IOC_RW, typ, nr, size); }
+
+// -------------------- MMIO Register Bank Abstraction --------------------
+
+struct RegBank {
+    base: int,
+    size: int,
+    endian: int,
+    flags: int
+}
+
+fn regbank_init(rb: *RegBank, base: int, size: int, endian: int) {
+    rb.base = base;
+    rb.size = size;
+    rb.endian = endian;
+    rb.flags = 0;
+}
+
+fn regbank_read8(rb: *RegBank, off: int) -> int {
+    if off < 0 || off + 1 > rb.size { return -1; }
+    return mmio_read8(rb.base + off);
+}
+
+fn regbank_write8(rb: *RegBank, off: int, val: int) -> int {
+    if off < 0 || off + 1 > rb.size { return -1; }
+    mmio_write8(rb.base + off, val & 255);
+    return 0;
+}
+
+fn regbank_read16(rb: *RegBank, off: int) -> int {
+    if off < 0 || off + 2 > rb.size { return -1; }
+    if rb.endian == DRV_ENDIAN_BE {
+        mem_fence();
+        let v = load16_be(rb.base + off);
+        mem_fence();
+        return v;
+    }
+    return mmio_read16(rb.base + off);
+}
+
+fn regbank_write16(rb: *RegBank, off: int, val: int) -> int {
+    if off < 0 || off + 2 > rb.size { return -1; }
+    if rb.endian == DRV_ENDIAN_BE {
+        mem_fence();
+        store16_be(rb.base + off, val & 65535);
+        mem_fence();
+        return 0;
+    }
+    mmio_write16(rb.base + off, val & 65535);
+    return 0;
+}
+
+fn regbank_read32(rb: *RegBank, off: int) -> int {
+    if off < 0 || off + 4 > rb.size { return -1; }
+    if rb.endian == DRV_ENDIAN_BE {
+        mem_fence();
+        let v = load32_be(rb.base + off);
+        mem_fence();
+        return v;
+    }
+    return mmio_read32(rb.base + off);
+}
+
+fn regbank_write32(rb: *RegBank, off: int, val: int) -> int {
+    if off < 0 || off + 4 > rb.size { return -1; }
+    if rb.endian == DRV_ENDIAN_BE {
+        mem_fence();
+        store32_be(rb.base + off, val & 0xFFFFFFFF);
+        mem_fence();
+        return 0;
+    }
+    mmio_write32(rb.base + off, val & 0xFFFFFFFF);
+    return 0;
+}
+
+fn regbank_read64(rb: *RegBank, off: int) -> int {
+    if off < 0 || off + 8 > rb.size { return -1; }
+    if rb.endian == DRV_ENDIAN_BE {
+        mem_fence();
+        let v = load64_be(rb.base + off);
+        mem_fence();
+        return v;
+    }
+    return mmio_read64(rb.base + off);
+}
+
+fn regbank_write64(rb: *RegBank, off: int, val: int) -> int {
+    if off < 0 || off + 8 > rb.size { return -1; }
+    if rb.endian == DRV_ENDIAN_BE {
+        mem_fence();
+        store64_be(rb.base + off, val);
+        mem_fence();
+        return 0;
+    }
+    mmio_write64(rb.base + off, val);
+    return 0;
+}
+
+fn regbank_read_field32(rb: *RegBank, off: int, lsb: int, width: int) -> int {
+    let raw = regbank_read32(rb, off);
+    return bit_extract(raw, lsb, width);
+}
+
+fn regbank_write_field32(rb: *RegBank, off: int, lsb: int, width: int, fval: int) -> int {
+    if off < 0 || off + 4 > rb.size { return -1; }
+    let cur = regbank_read32(rb, off);
+    let nxt = bit_insert(cur, fval, lsb, width);
+    return regbank_write32(rb, off, nxt);
+}
+
+fn regbank_set_bits32(rb: *RegBank, off: int, mask: int) -> int {
+    if off < 0 || off + 4 > rb.size { return -1; }
+    return regbank_write32(rb, off, regbank_read32(rb, off) | mask);
+}
+
+fn regbank_clear_bits32(rb: *RegBank, off: int, mask: int) -> int {
+    if off < 0 || off + 4 > rb.size { return -1; }
+    return regbank_write32(rb, off, regbank_read32(rb, off) & (~mask));
+}
+
+// Poll 32-bit register until `(val & mask) == want` or `timeout_ns` expires.
+// Returns 1 on match, 0 on timeout, -1 on invalid offset.
+fn regbank_poll32(rb: *RegBank, off: int, mask: int, want: int, timeout_ns: int) -> int {
+    if off < 0 || off + 4 > rb.size { return -1; }
+    let t0 = time_ns();
+    while 1 {
+        let v = regbank_read32(rb, off);
+        if (v & mask) == want { return 1; }
+        if timeout_ns <= 0 || (time_ns() - t0) >= timeout_ns { return 0; }
+        cpu_pause();
+    }
+    return 0;
+}
+
+// -------------------- Lock-Free DMA Descriptor Ring ---------------------
+// Descriptor layout (32 bytes each):
+//   +0  addr  (u64)  guest/DMA buffer address
+//   +8  len   (u64)  byte length
+//   +16 flags (u64)  device-specific descriptor flags
+//   +24 tag   (u64)  cookie / completion token
+
+struct DmaRing {
+    base: int,
+    cap: int,
+    mask: int,
+    head: int,
+    tail: int,
+    doorbell_addr: int
+}
+
+fn dmaring_init(dr: *DmaRing, base: int, cap_pow2: int, doorbell_addr: int) -> int {
+    if cap_pow2 < 2 || (cap_pow2 & (cap_pow2 - 1)) != 0 { return -1; }
+    dr.base = base;
+    dr.cap = cap_pow2;
+    dr.mask = cap_pow2 - 1;
+    dr.head = 0;
+    dr.tail = 0;
+    dr.doorbell_addr = doorbell_addr;
+    mem_fill(base, cap_pow2 * 32, 0);
+    mem_fence();
+    return 0;
+}
+
+fn dmaring_pending(dr: *DmaRing) -> int {
+    return (dr.tail - dr.head) & dr.mask;
+}
+
+fn dmaring_space(dr: *DmaRing) -> int {
+    return (dr.cap - 1) - dmaring_pending(dr);
+}
+
+fn dmaring_push(dr: *DmaRing, buf_addr: int, len: int, flags: int, tag: int) -> int {
+    let nxt = (dr.tail + 1) & dr.mask;
+    if nxt == dr.head { return -1; }
+    let slot = dr.base + dr.tail * 32;
+    store64(slot, buf_addr);
+    store64(slot + 8, len);
+    store64(slot + 16, flags);
+    store64(slot + 24, tag);
+    mem_fence();
+    dr.tail = nxt;
+    if dr.doorbell_addr != 0 {
+        mmio_write32(dr.doorbell_addr, nxt);
+    }
+    return 0;
+}
+
+fn dmaring_pop(dr: *DmaRing, out_desc32: int) -> int {
+    if dr.head == dr.tail { return 0; }
+    mem_fence();
+    let slot = dr.base + dr.head * 32;
+    if out_desc32 != 0 {
+        store64(out_desc32, load64(slot));
+        store64(out_desc32 + 8, load64(slot + 8));
+        store64(out_desc32 + 16, load64(slot + 16));
+        store64(out_desc32 + 24, load64(slot + 24));
+    }
+    dr.head = (dr.head + 1) & dr.mask;
+    return 1;
+}
+
+// -------------------- Device FD + ioctl Wrapper -------------------------
+
+struct DevHandle {
+    fd: int,
+    flags: int
+}
+
+fn dev_open(dh: *DevHandle, path: str, flags: int) -> int {
+    let fd = fd_open(path, flags, 0);
+    dh.fd = fd;
+    dh.flags = flags;
+    return fd;
+}
+
+fn dev_ioctl(dh: *DevHandle, req: int, arg_ptr: int) -> int {
+    if dh.fd < 0 { return -1; }
+    return sys_ioctl(dh.fd, req, arg_ptr);
+}
+
+fn dev_close(dh: *DevHandle) -> int {
+    if dh.fd < 0 { return 0; }
+    let r = fd_close(dh.fd);
+    dh.fd = -1;
+    return r;
+}
+
+// -------------------- Protocol / Firmware Packet Cursor -----------------
+
+struct PktCursor {
+    buf: int,
+    pos: int,
+    len: int
+}
+
+fn pkt_init(pc: *PktCursor, buf: int, len: int) {
+    pc.buf = buf;
+    pc.pos = 0;
+    pc.len = len;
+}
+
+fn pkt_rem(pc: *PktCursor) -> int { return pc.len - pc.pos; }
+
+fn pkt_read_u8(pc: *PktCursor) -> int {
+    if pc.pos + 1 > pc.len { return -1; }
+    let v = load8(pc.buf + pc.pos);
+    pc.pos += 1;
+    return v;
+}
+
+fn pkt_read_u16_be(pc: *PktCursor) -> int {
+    if pc.pos + 2 > pc.len { return -1; }
+    let v = load16_be(pc.buf + pc.pos);
+    pc.pos += 2;
+    return v;
+}
+
+fn pkt_read_u32_be(pc: *PktCursor) -> int {
+    if pc.pos + 4 > pc.len { return -1; }
+    let v = load32_be(pc.buf + pc.pos);
+    pc.pos += 4;
+    return v;
+}
+
+fn pkt_read_u64_be(pc: *PktCursor) -> int {
+    if pc.pos + 8 > pc.len { return -1; }
+    let v = load64_be(pc.buf + pc.pos);
+    pc.pos += 8;
+    return v;
+}
+
+fn pkt_write_u8(pc: *PktCursor, v: int) -> int {
+    if pc.pos + 1 > pc.len { return -1; }
+    store8(pc.buf + pc.pos, v & 255);
+    pc.pos += 1;
+    return 0;
+}
+
+fn pkt_write_u16_be(pc: *PktCursor, v: int) -> int {
+    if pc.pos + 2 > pc.len { return -1; }
+    store16_be(pc.buf + pc.pos, v & 65535);
+    pc.pos += 2;
+    return 0;
+}
+
+fn pkt_write_u32_be(pc: *PktCursor, v: int) -> int {
+    if pc.pos + 4 > pc.len { return -1; }
+    store32_be(pc.buf + pc.pos, v & 0xFFFFFFFF);
+    pc.pos += 4;
+    return 0;
+}
+
+fn pkt_write_u64_be(pc: *PktCursor, v: int) -> int {
+    if pc.pos + 8 > pc.len { return -1; }
+    store64_be(pc.buf + pc.pos, v);
+    pc.pos += 8;
+    return 0;
+}
+
+// RFC 1071 16-bit ones-complement Internet/header checksum
+fn pkt_checksum16(buf: int, len: int) -> int {
+    let sum = 0;
+    let i = 0;
+    while i + 1 < len {
+        sum += load16_be(buf + i);
+        i += 2;
+    }
+    if i < len {
+        sum += load8(buf + i) << 8;
+    }
+    while (sum >>> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >>> 16);
+    }
+    return (~sum) & 0xFFFF;
+}
+
+// -------------------- Little-Endian PktCursor Helpers -------------------
+
+fn pkt_skip(pc: *PktCursor, n: int) -> int {
+    if n < 0 || pc.pos + n > pc.len { return -1; }
+    pc.pos += n;
+    return 0;
+}
+
+fn pkt_read_u16_le(pc: *PktCursor) -> int {
+    if pc.pos + 2 > pc.len { return -1; }
+    let b0 = load8(pc.buf + pc.pos);
+    let b1 = load8(pc.buf + pc.pos + 1);
+    pc.pos += 2;
+    return b0 | (b1 << 8);
+}
+
+fn pkt_read_u32_le(pc: *PktCursor) -> int {
+    if pc.pos + 4 > pc.len { return -1; }
+    let b0 = load8(pc.buf + pc.pos);
+    let b1 = load8(pc.buf + pc.pos + 1);
+    let b2 = load8(pc.buf + pc.pos + 2);
+    let b3 = load8(pc.buf + pc.pos + 3);
+    pc.pos += 4;
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+fn pkt_write_u16_le(pc: *PktCursor, v: int) -> int {
+    if pc.pos + 2 > pc.len { return -1; }
+    store8(pc.buf + pc.pos,     v & 255);
+    store8(pc.buf + pc.pos + 1, (v >>> 8) & 255);
+    pc.pos += 2;
+    return 0;
+}
+
+fn pkt_write_u32_le(pc: *PktCursor, v: int) -> int {
+    if pc.pos + 4 > pc.len { return -1; }
+    store8(pc.buf + pc.pos,     v & 255);
+    store8(pc.buf + pc.pos + 1, (v >>> 8) & 255);
+    store8(pc.buf + pc.pos + 2, (v >>> 16) & 255);
+    store8(pc.buf + pc.pos + 3, (v >>> 24) & 255);
+    pc.pos += 4;
+    return 0;
+}
+
+// -------------------- DMA Alignment & Spin-Bounded Poll -----------------
+
+fn drv_align_up(val: int, align_pow2: int) -> int {
+    if align_pow2 <= 1 { return val; }
+    let m = align_pow2 - 1;
+    return (val + m) & (~m);
+}
+
+fn drv_align_down(val: int, align_pow2: int) -> int {
+    if align_pow2 <= 1 { return val; }
+    return val & (~(align_pow2 - 1));
+}
+
+fn drv_is_aligned(val: int, align_pow2: int) -> int {
+    if align_pow2 <= 1 { return 1; }
+    if (val & (align_pow2 - 1)) == 0 { return 1; }
+    return 0;
+}
+
+// Deterministic spin-bounded register poll (1=matched, 0=timed out, -1=bad offset)
+fn regbank_poll_spins32(rb: *RegBank, off: int, mask: int, want: int, max_spins: int) -> int {
+    if off < 0 || off + 4 > rb.size { return -1; }
+    let i = 0;
+    while i < max_spins {
+        let v = regbank_read32(rb, off);
+        if (v & mask) == want { return 1; }
+        cpu_pause();
+        i += 1;
+    }
+    return 0;
+}
+
+// -------------------- PCI / PCIe Config & BAR Helpers -------------------
+
+fn pci_bdf_pack(bus: int, dev: int, func: int) -> int {
+    return ((bus & 255) << 8) | ((dev & 31) << 3) | (func & 7);
+}
+
+fn pci_cfg_addr(bus: int, dev: int, func: int, reg: int) -> int {
+    return 0x80000000 | ((bus & 255) << 16) | ((dev & 31) << 11) | ((func & 7) << 8) | (reg & 0xFC);
+}
+
+fn pci_ecam_off(bus: int, dev: int, func: int, reg: int) -> int {
+    return ((bus & 255) << 20) | ((dev & 31) << 15) | ((func & 7) << 12) | (reg & 0xFFF);
+}
+
+fn pci_bar_is_io(bar_raw: int) -> int {
+    return bar_raw & 1;
+}
+
+fn pci_bar_is_64(bar_raw: int) -> int {
+    if (bar_raw & 1) != 0 { return 0; }
+    if ((bar_raw >>> 1) & 3) == 2 { return 1; }
+    return 0;
+}
+
+fn pci_bar_is_prefetch(bar_raw: int) -> int {
+    if (bar_raw & 1) != 0 { return 0; }
+    return (bar_raw >>> 3) & 1;
+}
+
+fn pci_bar_base32(bar_raw: int) -> int {
+    if (bar_raw & 1) != 0 { return bar_raw & 0xFFFFFFFC; }
+    return bar_raw & 0xFFFFFFF0;
+}
+
+fn pci_bar_base64(bar_lo: int, bar_hi: int) -> int {
+    let lo = bar_lo & 0xFFFFFFF0;
+    return lo | ((bar_hi & 0xFFFFFFFF) << 32);
+}
+
+// Walk PCI capability linked list inside a 256+ byte config-space buffer.
+// Returns capability byte offset (>0) or -1 if not found.
+fn pci_cap_find(cfg_base: int, cfg_len: int, cap_id: int) -> int {
+    if cfg_len < 64 { return -1; }
+    let status = load8(cfg_base + 6) | (load8(cfg_base + 7) << 8);
+    if (status & 0x0010) == 0 { return -1; }
+    let ptr = load8(cfg_base + 0x34) & 0xFC;
+    let hops = 0;
+    while ptr >= 0x40 && ptr + 2 <= cfg_len && hops < 48 {
+        let id = load8(cfg_base + ptr);
+        if id == cap_id { return ptr; }
+        ptr = load8(cfg_base + ptr + 1) & 0xFC;
+        hops += 1;
+    }
+    return -1;
+}
+
+// -------------------- Lock-Free SPSC Event / IRQ Queue ------------------
+
+struct IrqQueue {
+    base: int,
+    cap: int,
+    mask: int,
+    head: int,
+    tail: int
+}
+
+fn irqq_init(q: *IrqQueue, base: int, cap_pow2: int) -> int {
+    if cap_pow2 < 2 || (cap_pow2 & (cap_pow2 - 1)) != 0 { return -1; }
+    q.base = base;
+    q.cap = cap_pow2;
+    q.mask = cap_pow2 - 1;
+    q.head = 0;
+    q.tail = 0;
+    mem_fill(base, cap_pow2 * 8, 0);
+    mem_fence();
+    return 0;
+}
+
+fn irqq_count(q: *IrqQueue) -> int {
+    return (q.tail - q.head) & q.mask;
+}
+
+fn irqq_is_empty(q: *IrqQueue) -> int {
+    if q.head == q.tail { return 1; }
+    return 0;
+}
+
+fn irqq_is_full(q: *IrqQueue) -> int {
+    if ((q.tail + 1) & q.mask) == q.head { return 1; }
+    return 0;
+}
+
+fn irqq_push(q: *IrqQueue, event_word: int) -> int {
+    let nxt = (q.tail + 1) & q.mask;
+    if nxt == q.head { return -1; }
+    store64(q.base + q.tail * 8, event_word);
+    mem_fence();
+    q.tail = nxt;
+    return 0;
+}
+
+fn irqq_pop(q: *IrqQueue, out_ptr: int) -> int {
+    if q.head == q.tail { return 0; }
+    mem_fence();
+    let val = load64(q.base + q.head * 8);
+    if out_ptr != 0 { store64(out_ptr, val); }
+    q.head = (q.head + 1) & q.mask;
+    return 1;
+}

@@ -1,0 +1,84 @@
+// sys.athlib — Kernel telemetry, zero-waste memory helpers & sandboxed process API
+// Built purely on Atherium's core kernel syscalls (zero external C libraries).
+
+struct KernelInfo {
+    pid: int;
+    ppid: int;
+    page_size: int;
+    cpus: int;
+    uptime_sec: int;
+    total_ram: int;
+    free_ram: int;
+    procs: int;
+    sysname: u8[64];
+    release: u8[64];
+    machine: u8[64];
+}
+
+struct SandboxProcEntry {
+    pid: int;
+    ppid: int;
+    pgid: int;
+    state_ch: int;
+    comm: u8[32];
+}
+
+fn sys_query_kernel(out: *KernelInfo) -> int {
+    if (out == 0) {
+        return -1;
+    }
+    return sys_info(out, 256);
+}
+
+fn sys_page_align_up(x: int) -> int {
+    return (x + 4095) & -4096;
+}
+
+fn sys_release_pages(addr: int, bytes: int) -> int {
+    return mem_decommit(addr, bytes);
+}
+
+// Run a sandboxed command to completion with timeout_ms, capturing output into `out_buf`
+// (`out_len_ptr` receives captured byte count). Returns exit code (0..255), -2 on timeout,
+// -100 if --allow-exec is not enabled, or -1 on error.
+fn sbx_exec_capture(cmd: str, sbx_dir: str, out_buf: int, max_bytes: int,
+                    out_len_ptr: int, timeout_ms: int) -> int {
+    if (out_len_ptr != 0) {
+        store64(out_len_ptr, 0);
+    }
+    let slot: int = proc_spawn_sbx(cmd, sbx_dir);
+    if (slot < 0) {
+        return slot;
+    }
+    let total: int = 0;
+    let deadline_ns: int = time_ns() + timeout_ms * 1000000;
+    while (1) {
+        let rem_cap: int = max_bytes - total;
+        let chunk_dst: int = out_buf + total;
+        if (rem_cap <= 0) {
+            rem_cap = 0;
+            chunk_dst = out_buf;
+        }
+        let n: int = proc_poll_sbx(slot, chunk_dst, rem_cap);
+        if (n > 0) {
+            total = total + n;
+        } else {
+            if (n == -2) {
+                break;
+            }
+            if (timeout_ms >= 0 && time_ns() >= deadline_ns) {
+                proc_kill_sbx(slot, 9);
+                proc_wait_sbx(slot, 200);
+                if (out_len_ptr != 0) {
+                    store64(out_len_ptr, total);
+                }
+                return -2;
+            }
+            sleep_ns(500000);
+        }
+    }
+    if (out_len_ptr != 0) {
+        store64(out_len_ptr, total);
+    }
+    return proc_wait_sbx(slot, 1000);
+}

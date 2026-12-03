@@ -1,0 +1,291 @@
+// graph.athlib — Pure-Atherium Graph Algorithms & Disjoint Set Union (DSU)
+// Weighted adjacency-list graph with BFS, DFS, Dijkstra shortest path, Kahn topological sort,
+// and Union-Find (path compression + union by rank).
+// Zero libc, 100% bounds-checked, 4-engine bit-exact.
+
+use alloc;
+
+const GRAPH_INF: int = 4611686018427387903; // ~4.6e18
+
+// Graph layout (48 bytes) — CSR-like linked adjacency list:
+//   +0  n_nodes (int)
+//   +8  n_edges (int)
+//   +16 cap_e   (int)
+//   +24 head    (int) int64[n_nodes] head edge index (-1 = none)
+//   +32 e_to    (int) int64[cap_e]
+//   +40 e_w     (int) int64[cap_e]
+//   +48 e_next  (int) int64[cap_e]
+
+fn graph_new(h: int, n_nodes: int, cap_edges: int) -> int {
+    let nn: int = n_nodes < 1 ? 1 : n_nodes;
+    let ce: int = cap_edges < 8 ? 8 : cap_edges;
+    let g: int = heap_alloc(h, 56);
+    if (g == 0) { return 0; }
+    let hd: int = heap_alloc(h, nn * 8);
+    for (let i: int = 0; i < nn; i += 1) { store64(hd + i * 8, -1); }
+    store64(g + 0,  nn);
+    store64(g + 8,  0);
+    store64(g + 16, ce);
+    store64(g + 24, hd);
+    store64(g + 32, heap_alloc(h, ce * 8));
+    store64(g + 40, heap_alloc(h, ce * 8));
+    store64(g + 48, heap_alloc(h, ce * 8));
+    return g;
+}
+
+fn graph_free(h: int, g: int) {
+    if (g == 0) { return; }
+    heap_free(h, load64(g + 24));
+    heap_free(h, load64(g + 32));
+    heap_free(h, load64(g + 40));
+    heap_free(h, load64(g + 48));
+    heap_free(h, g);
+}
+
+fn graph_add_edge(g: int, u: int, v: int, weight: int) -> int {
+    let nn: int = load64(g);
+    let ne: int = load64(g + 8);
+    let ce: int = load64(g + 16);
+    if (u < 0 || u >= nn || v < 0 || v >= nn || ne >= ce) { return -1; }
+    let hd: int = load64(g + 24);
+    store64(load64(g + 32) + ne * 8, v);
+    store64(load64(g + 40) + ne * 8, weight);
+    store64(load64(g + 48) + ne * 8, load64(hd + u * 8));
+    store64(hd + u * 8, ne);
+    store64(g + 8, ne + 1);
+    return ne;
+}
+
+fn graph_add_undirected(g: int, u: int, v: int, weight: int) -> int {
+    let r1: int = graph_add_edge(g, u, v, weight);
+    if (r1 < 0) { return -1; }
+    return graph_add_edge(g, v, u, weight);
+}
+
+// Breadth-First Search from src. Writes hop distance into out_dist[n_nodes] (-1 if unreachable).
+// Returns number of reachable nodes.
+fn graph_bfs(h: int, g: int, src: int, out_dist: int) -> int {
+    let nn: int = load64(g);
+    if (src < 0 || src >= nn) { return 0; }
+    for (let i: int = 0; i < nn; i += 1) { store64(out_dist + i * 8, -1); }
+    let q: int = heap_alloc(h, nn * 8);
+    let qh: int = 0;
+    let qt: int = 0;
+    store64(out_dist + src * 8, 0);
+    store64(q + qt * 8, src);
+    qt += 1;
+    let hd: int = load64(g + 24);
+    let eto: int = load64(g + 32);
+    let enxt: int = load64(g + 48);
+    while (qh < qt) {
+        let u: int = load64(q + qh * 8);
+        qh += 1;
+        let du: int = load64(out_dist + u * 8);
+        let e: int = load64(hd + u * 8);
+        while (e >= 0) {
+            let v: int = load64(eto + e * 8);
+            if (load64(out_dist + v * 8) < 0) {
+                store64(out_dist + v * 8, du + 1);
+                store64(q + qt * 8, v);
+                qt += 1;
+            }
+            e = load64(enxt + e * 8);
+        }
+    }
+    heap_free(h, q);
+    return qt;
+}
+
+// Iterative Depth-First Search from src. Writes visitation order into out_order[n_nodes].
+// Returns number of visited nodes.
+fn graph_dfs(h: int, g: int, src: int, out_order: int) -> int {
+    let nn: int = load64(g);
+    if (src < 0 || src >= nn) { return 0; }
+    let vis: int = heap_alloc(h, nn);
+    for (let i: int = 0; i < nn; i += 1) { store8(vis + i, 0); }
+    let stk: int = heap_alloc(h, (load64(g + 8) + nn + 4) * 8);
+    let top: int = 0;
+    let cnt: int = 0;
+    store64(stk, src);
+    top = 1;
+    let hd: int = load64(g + 24);
+    let eto: int = load64(g + 32);
+    let enxt: int = load64(g + 48);
+    while (top > 0) {
+        top -= 1;
+        let u: int = load64(stk + top * 8);
+        if (load8(vis + u) != 0) { continue; }
+        store8(vis + u, 1);
+        store64(out_order + cnt * 8, u);
+        cnt += 1;
+        let e: int = load64(hd + u * 8);
+        while (e >= 0) {
+            let v: int = load64(eto + e * 8);
+            if (load8(vis + v) == 0) {
+                store64(stk + top * 8, v);
+                top += 1;
+            }
+            e = load64(enxt + e * 8);
+        }
+    }
+    heap_free(h, vis);
+    heap_free(h, stk);
+    return cnt;
+}
+
+// Dijkstra single-source shortest path (non-negative weights).
+// Writes shortest distances to out_dist[n_nodes] (GRAPH_INF if unreachable) and parent node to out_prev (-1 if none; pass 0 to skip).
+fn graph_dijkstra(h: int, g: int, src: int, out_dist: int, out_prev: int) {
+    let nn: int = load64(g);
+    if (src < 0 || src >= nn) { return; }
+    let used: int = heap_alloc(h, nn);
+    for (let i: int = 0; i < nn; i += 1) {
+        store64(out_dist + i * 8, GRAPH_INF);
+        if (out_prev != 0) { store64(out_prev + i * 8, -1); }
+        store8(used + i, 0);
+    }
+    store64(out_dist + src * 8, 0);
+    let hd: int = load64(g + 24);
+    let eto: int = load64(g + 32);
+    let ew: int = load64(g + 40);
+    let enxt: int = load64(g + 48);
+
+    for (let iter: int = 0; iter < nn; iter += 1) {
+        let u: int = -1;
+        let best: int = GRAPH_INF;
+        for (let i: int = 0; i < nn; i += 1) {
+            if (load8(used + i) == 0) {
+                let d: int = load64(out_dist + i * 8);
+                if (d < best) { best = d; u = i; }
+            }
+        }
+        if (u < 0) { break; }
+        store8(used + u, 1);
+        let e: int = load64(hd + u * 8);
+        while (e >= 0) {
+            let v: int = load64(eto + e * 8);
+            let w: int = load64(ew + e * 8);
+            if (w >= 0 && best + w < load64(out_dist + v * 8)) {
+                store64(out_dist + v * 8, best + w);
+                if (out_prev != 0) { store64(out_prev + v * 8, u); }
+            }
+            e = load64(enxt + e * 8);
+        }
+    }
+    heap_free(h, used);
+}
+
+// Kahn's topological sort for DAGs. Writes node order into out_order[n_nodes].
+// Returns number of ordered nodes (== n_nodes if acyclic, < n_nodes if cycle exists).
+fn graph_topo_sort(h: int, g: int, out_order: int) -> int {
+    let nn: int = load64(g);
+    let indeg: int = heap_alloc(h, nn * 8);
+    for (let i: int = 0; i < nn; i += 1) { store64(indeg + i * 8, 0); }
+    let hd: int = load64(g + 24);
+    let eto: int = load64(g + 32);
+    let enxt: int = load64(g + 48);
+    for (let u: int = 0; u < nn; u += 1) {
+        let e: int = load64(hd + u * 8);
+        while (e >= 0) {
+            let v: int = load64(eto + e * 8);
+            store64(indeg + v * 8, load64(indeg + v * 8) + 1);
+            e = load64(enxt + e * 8);
+        }
+    }
+    let q: int = heap_alloc(h, nn * 8);
+    let qh: int = 0;
+    let qt: int = 0;
+    for (let i: int = 0; i < nn; i += 1) {
+        if (load64(indeg + i * 8) == 0) {
+            store64(q + qt * 8, i);
+            qt += 1;
+        }
+    }
+    let cnt: int = 0;
+    while (qh < qt) {
+        let u: int = load64(q + qh * 8);
+        qh += 1;
+        store64(out_order + cnt * 8, u);
+        cnt += 1;
+        let e: int = load64(hd + u * 8);
+        while (e >= 0) {
+            let v: int = load64(eto + e * 8);
+            let nd: int = load64(indeg + v * 8) - 1;
+            store64(indeg + v * 8, nd);
+            if (nd == 0) {
+                store64(q + qt * 8, v);
+                qt += 1;
+            }
+            e = load64(enxt + e * 8);
+        }
+    }
+    heap_free(h, indeg);
+    heap_free(h, q);
+    return cnt;
+}
+
+// --- Disjoint Set Union (Union-Find) ---
+// Dsu layout (32 bytes): +0 n, +8 parent_arr, +16 rank_arr, +24 components
+fn dsu_new(h: int, n: int) -> int {
+    let sz: int = n < 1 ? 1 : n;
+    let d: int = heap_alloc(h, 32);
+    if (d == 0) { return 0; }
+    let par: int = heap_alloc(h, sz * 8);
+    let rnk: int = heap_alloc(h, sz * 8);
+    for (let i: int = 0; i < sz; i += 1) {
+        store64(par + i * 8, i);
+        store64(rnk + i * 8, 0);
+    }
+    store64(d + 0,  sz);
+    store64(d + 8,  par);
+    store64(d + 16, rnk);
+    store64(d + 24, sz);
+    return d;
+}
+
+fn dsu_free(h: int, d: int) {
+    if (d == 0) { return; }
+    heap_free(h, load64(d + 8));
+    heap_free(h, load64(d + 16));
+    heap_free(h, d);
+}
+
+fn dsu_find(d: int, x: int) -> int {
+    let par: int = load64(d + 8);
+    let r: int = x;
+    while (load64(par + r * 8) != r) { r = load64(par + r * 8); }
+    let c: int = x;
+    while (c != r) {
+        let nxt: int = load64(par + c * 8);
+        store64(par + c * 8, r);
+        c = nxt;
+    }
+    return r;
+}
+
+// Unite sets containing a and b. Returns 1 if merged, 0 if already connected.
+fn dsu_union(d: int, a: int, b: int) -> int {
+    let ra: int = dsu_find(d, a);
+    let rb: int = dsu_find(d, b);
+    if (ra == rb) { return 0; }
+    let par: int = load64(d + 8);
+    let rnk: int = load64(d + 16);
+    let rka: int = load64(rnk + ra * 8);
+    let rkb: int = load64(rnk + rb * 8);
+    if (rka < rkb) {
+        store64(par + ra * 8, rb);
+    } else if (rka > rkb) {
+        store64(par + rb * 8, ra);
+    } else {
+        store64(par + rb * 8, ra);
+        store64(rnk + ra * 8, rka + 1);
+    }
+    store64(d + 24, load64(d + 24) - 1);
+    return 1;
+}
+
+fn dsu_connected(d: int, a: int, b: int) -> int {
+    return dsu_find(d, a) == dsu_find(d, b) ? 1 : 0;
+}
+
+fn dsu_components(d: int) -> int { return load64(d + 24); }

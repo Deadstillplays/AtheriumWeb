@@ -1,0 +1,220 @@
+// regex.athlib — Pure-Atherium Zero-Dependency Regular Expression Engine
+// Supports: literals, '.', '^', '$', '*', '+', '?', '[a-z0-9_]', '[^...]',
+// escapes (\d \D \w \W \s \S \. \* \+ \? \[ \] \\), step-bounded (ReDoS-safe).
+// 100% 4-engine bit-exact across VM-Ref, VM-Threaded, VM-JIT, and Native ELF64.
+
+use alloc;
+use str;
+
+const RX_MAX_STEPS: int = 100000;
+let g_rx_steps: int = 0;
+
+fn rx_is_digit(c: int) -> int { return (c >= 48 && c <= 57) ? 1 : 0; }
+fn rx_is_space(c: int) -> int { return (c == 32 || c == 9 || c == 10 || c == 13) ? 1 : 0; }
+fn rx_is_word(c: int) -> int {
+    if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) { return 1; }
+    return 0;
+}
+
+// Match single escape class '\x' against byte c
+fn rx_match_esc(esc: int, c: int) -> int {
+    if (esc == 100) { return rx_is_digit(c); }        // \d
+    if (esc == 68)  { return 1 - rx_is_digit(c); }    // \D
+    if (esc == 119) { return rx_is_word(c); }         // \w
+    if (esc == 87)  { return 1 - rx_is_word(c); }     // \W
+    if (esc == 115) { return rx_is_space(c); }        // \s
+    if (esc == 83)  { return 1 - rx_is_space(c); }    // \S
+    if (esc == 110) { return (c == 10) ? 1 : 0; }     // \n
+    if (esc == 116) { return (c == 9) ? 1 : 0; }      // \t
+    if (esc == 114) { return (c == 13) ? 1 : 0; }     // \r
+    return (c == esc) ? 1 : 0;
+}
+
+// Find closing ']' of character class starting at pat[pi] == '['
+fn rx_class_end(pat: int, plen: int, pi: int) -> int {
+    let i: int = pi + 1;
+    if (i < plen && load8(pat + i) == 94) { i += 1; }
+    if (i < plen && load8(pat + i) == 93) { i += 1; }
+    while (i < plen) {
+        let ch: int = load8(pat + i);
+        if (ch == 92 && i + 1 < plen) { i += 2; continue; }
+        if (ch == 93) { return i; }
+        i += 1;
+    }
+    return plen - 1;
+}
+
+// Match character class [ ... ] at pat[pi .. end] against byte c
+fn rx_match_class(pat: int, pi: int, cend: int, c: int) -> int {
+    let i: int = pi + 1;
+    let neg: int = 0;
+    if (i < cend && load8(pat + i) == 94) { neg = 1; i += 1; }
+    let matched: int = 0;
+    while (i < cend) {
+        let a: int = load8(pat + i);
+        if (a == 92 && i + 1 < cend) {
+            if (rx_match_esc(load8(pat + i + 1), c)) { matched = 1; }
+            i += 2;
+            continue;
+        }
+        if (i + 2 < cend && load8(pat + i + 1) == 45) {
+            let b: int = load8(pat + i + 2);
+            if (c >= a && c <= b) { matched = 1; }
+            i += 3;
+            continue;
+        }
+        if (c == a) { matched = 1; }
+        i += 1;
+    }
+    if (neg) { return 1 - matched; }
+    return matched;
+}
+
+// Measure atom length at pat[pi] and return atom end index
+fn rx_atom_next(pat: int, plen: int, pi: int) -> int {
+    let ch: int = load8(pat + pi);
+    if (ch == 92 && pi + 1 < plen) { return pi + 2; }
+    if (ch == 91) { return rx_class_end(pat, plen, pi) + 1; }
+    return pi + 1;
+}
+
+// Match one atom pat[pi .. aend) against text byte c
+fn rx_match_atom(pat: int, plen: int, pi: int, aend: int, c: int) -> int {
+    let ch: int = load8(pat + pi);
+    if (ch == 46) { return (c != 10) ? 1 : 0; } // '.' matches any non-newline
+    if (ch == 92 && pi + 1 < plen) { return rx_match_esc(load8(pat + pi + 1), c); }
+    if (ch == 91) { return rx_match_class(pat, pi, aend - 1, c); }
+    return (c == ch) ? 1 : 0;
+}
+
+// Recursive matcher: returns end offset in text (>= 0) on match, or -1
+fn rx_match_here(pat: int, plen: int, pi: int, txt: int, tlen: int, ti: int) -> int {
+    g_rx_steps += 1;
+    if (g_rx_steps > RX_MAX_STEPS) { return -1; }
+    if (pi >= plen) { return ti; }
+    let ch: int = load8(pat + pi);
+    if (ch == 36 && pi + 1 == plen) { // '$'
+        if (ti == tlen) { return ti; }
+        return -1;
+    }
+
+    let aend: int = rx_atom_next(pat, plen, pi);
+    let quant: int = 0;
+    if (aend < plen) {
+        let q: int = load8(pat + aend);
+        if (q == 42 || q == 43 || q == 63) { quant = q; } // '*', '+', '?'
+    }
+
+    if (quant == 42 || quant == 43) {
+        let min_rep: int = (quant == 43) ? 1 : 0;
+        let max_ti: int = ti;
+        while (max_ti < tlen && rx_match_atom(pat, plen, pi, aend, load8(txt + max_ti))) {
+            max_ti += 1;
+        }
+        // Greedy backtrack from max_ti down to ti + min_rep
+        let cur: int = max_ti;
+        while (cur >= ti + min_rep) {
+            let res: int = rx_match_here(pat, plen, aend + 1, txt, tlen, cur);
+            if (res >= 0) { return res; }
+            cur -= 1;
+        }
+        return -1;
+    }
+
+    if (quant == 63) {
+        if (ti < tlen && rx_match_atom(pat, plen, pi, aend, load8(txt + ti))) {
+            let r1: int = rx_match_here(pat, plen, aend + 1, txt, tlen, ti + 1);
+            if (r1 >= 0) { return r1; }
+        }
+        return rx_match_here(pat, plen, aend + 1, txt, tlen, ti);
+    }
+
+    if (ti < tlen && rx_match_atom(pat, plen, pi, aend, load8(txt + ti))) {
+        return rx_match_here(pat, plen, aend, txt, tlen, ti + 1);
+    }
+    return -1;
+}
+
+// Find first match of pat inside txt starting at start_off.
+// Returns 1 on match (writing start/end offsets into out_start/out_end if != 0), 0 otherwise.
+fn regex_find_from(pat: int, txt: int, start_off: int, out_start: int, out_end: int) -> int {
+    let plen: int = str_len(pat);
+    let tlen: int = str_len(txt);
+    if (start_off < 0 || start_off > tlen) { return 0; }
+    g_rx_steps = 0;
+
+    if (plen > 0 && load8(pat) == 94) { // '^' anchored
+        if (start_off != 0) { return 0; }
+        let e: int = rx_match_here(pat, plen, 1, txt, tlen, 0);
+        if (e >= 0) {
+            if (out_start != 0) { store64(out_start, 0); }
+            if (out_end != 0)   { store64(out_end, e); }
+            return 1;
+        }
+        return 0;
+    }
+
+    for (let pos: int = start_off; pos <= tlen; pos += 1) {
+        let e2: int = rx_match_here(pat, plen, 0, txt, tlen, pos);
+        if (e2 >= 0) {
+            if (out_start != 0) { store64(out_start, pos); }
+            if (out_end != 0)   { store64(out_end, e2); }
+            return 1;
+        }
+        if (g_rx_steps > RX_MAX_STEPS) { return 0; }
+    }
+    return 0;
+}
+
+fn regex_find(pat: int, txt: int, out_start: int, out_end: int) -> int {
+    return regex_find_from(pat, txt, 0, out_start, out_end);
+}
+
+fn regex_match(pat: int, txt: int) -> int {
+    return regex_find_from(pat, txt, 0, 0, 0);
+}
+
+fn regex_count(h: int, pat: int, txt: int) -> int {
+    let box: int = heap_alloc(h, 16);
+    if (box == 0) { return 0; }
+    let tlen: int = str_len(txt);
+    let pos: int = 0;
+    let cnt: int = 0;
+    while (pos <= tlen) {
+        if (!regex_find_from(pat, txt, pos, box, box + 8)) { break; }
+        cnt += 1;
+        let e: int = load64(box + 8);
+        if (e <= pos) { pos += 1; } else { pos = e; }
+    }
+    heap_free(h, box);
+    return cnt;
+}
+
+// Replace all non-overlapping matches of pat in txt with repl, returning a new StrBuf.
+fn regex_replace_all(h: int, pat: int, txt: int, repl: int) -> int {
+    let sb: int = sb_new(h, str_len(txt) + 32);
+    if (sb == 0) { return 0; }
+    let box: int = heap_alloc(h, 16);
+    if (box == 0) { return sb; }
+    let tlen: int = str_len(txt);
+    let rlen: int = str_len(repl);
+    let pos: int = 0;
+    while (pos <= tlen) {
+        if (!regex_find_from(pat, txt, pos, box, box + 8)) {
+            if (pos < tlen) { sb_append_raw(h, sb, txt + pos, tlen - pos); }
+            break;
+        }
+        let s: int = load64(box);
+        let e: int = load64(box + 8);
+        if (s > pos) { sb_append_raw(h, sb, txt + pos, s - pos); }
+        if (rlen > 0) { sb_append_raw(h, sb, repl, rlen); }
+        if (e <= pos) {
+            if (pos < tlen) { sb_push_char(h, sb, load8(txt + pos)); }
+            pos += 1;
+        } else {
+            pos = e;
+        }
+    }
+    heap_free(h, box);
+    return sb;
+}

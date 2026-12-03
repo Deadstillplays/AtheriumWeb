@@ -1,0 +1,642 @@
+// collections.athlib — Pure-Atherium Data Structures & Algorithms (v0.20.0)
+// Includes: Deque (auto-growing ring buffer), MinHeap PriorityQueue (prio,val),
+// BitSet (hardware popcnt), StrMap (open-addressing string->int map), and
+// Introsort (median-of-3 quicksort + heapsort fallback) + array algorithms.
+// Zero libc, 100% 4-engine identical across VM-Ref, VM-Threaded, VM-JIT, Native.
+
+use alloc;
+use algo;
+
+// ============================================================================
+// 1. Deque (O(1) amortized push/pop front & back, power-of-2 ring buffer)
+// ============================================================================
+// Header (32 bytes): +0 data, +8 head, +16 len, +24 cap (power of 2)
+
+fn deque_new(h: int, init_cap: int) -> int {
+    let cap: int = 8;
+    while (cap < init_cap && cap < 0x10000000) {
+        cap = cap * 2;
+    }
+    let dq: int = heap_alloc(h, 32);
+    if (dq == 0) { return 0; }
+    let data: int = heap_alloc(h, cap * 8);
+    if (data == 0) {
+        heap_free(h, dq);
+        return 0;
+    }
+    store64(dq + 0, data);
+    store64(dq + 8, 0);
+    store64(dq + 16, 0);
+    store64(dq + 24, cap);
+    return dq;
+}
+
+fn deque_free(h: int, dq: int) {
+    if (dq == 0) { return; }
+    let data: int = load64(dq + 0);
+    if (data != 0) { heap_free(h, data); }
+    heap_free(h, dq);
+}
+
+fn deque_len(dq: int) -> int {
+    return load64(dq + 16);
+}
+
+fn deque_grow(h: int, dq: int) -> int {
+    let old_data: int = load64(dq + 0);
+    let head: int = load64(dq + 8);
+    let len: int = load64(dq + 16);
+    let cap: int = load64(dq + 24);
+    let ncap: int = cap * 2;
+    let ndata: int = heap_alloc(h, ncap * 8);
+    if (ndata == 0) { return 0; }
+    let mask: int = cap - 1;
+    for (let i: int = 0; i < len; i = i + 1) {
+        store64(ndata + i * 8, load64(old_data + ((head + i) & mask) * 8));
+    }
+    heap_free(h, old_data);
+    store64(dq + 0, ndata);
+    store64(dq + 8, 0);
+    store64(dq + 24, ncap);
+    return 1;
+}
+
+fn deque_push_back(h: int, dq: int, val: int) -> int {
+    let len: int = load64(dq + 16);
+    let cap: int = load64(dq + 24);
+    if (len >= cap) {
+        if (deque_grow(h, dq) == 0) { return 0; }
+        cap = load64(dq + 24);
+    }
+    let data: int = load64(dq + 0);
+    let head: int = load64(dq + 8);
+    let idx: int = (head + len) & (cap - 1);
+    store64(data + idx * 8, val);
+    store64(dq + 16, len + 1);
+    return 1;
+}
+
+fn deque_push_front(h: int, dq: int, val: int) -> int {
+    let len: int = load64(dq + 16);
+    let cap: int = load64(dq + 24);
+    if (len >= cap) {
+        if (deque_grow(h, dq) == 0) { return 0; }
+        cap = load64(dq + 24);
+    }
+    let data: int = load64(dq + 0);
+    let head: int = (load64(dq + 8) - 1) & (cap - 1);
+    store64(data + head * 8, val);
+    store64(dq + 8, head);
+    store64(dq + 16, len + 1);
+    return 1;
+}
+
+fn deque_pop_front(dq: int, out_ptr: int) -> int {
+    let len: int = load64(dq + 16);
+    if (len <= 0) { return 0; }
+    let data: int = load64(dq + 0);
+    let head: int = load64(dq + 8);
+    let cap: int = load64(dq + 24);
+    if (out_ptr != 0) {
+        store64(out_ptr, load64(data + head * 8));
+    }
+    store64(dq + 8, (head + 1) & (cap - 1));
+    store64(dq + 16, len - 1);
+    return 1;
+}
+
+fn deque_pop_back(dq: int, out_ptr: int) -> int {
+    let len: int = load64(dq + 16);
+    if (len <= 0) { return 0; }
+    let data: int = load64(dq + 0);
+    let head: int = load64(dq + 8);
+    let cap: int = load64(dq + 24);
+    let idx: int = (head + len - 1) & (cap - 1);
+    if (out_ptr != 0) {
+        store64(out_ptr, load64(data + idx * 8));
+    }
+    store64(dq + 16, len - 1);
+    return 1;
+}
+
+fn deque_get(dq: int, i: int) -> int {
+    let len: int = load64(dq + 16);
+    if (i < 0 || i >= len) { return 0; }
+    let data: int = load64(dq + 0);
+    let head: int = load64(dq + 8);
+    let cap: int = load64(dq + 24);
+    return load64(data + ((head + i) & (cap - 1)) * 8);
+}
+
+// ============================================================================
+// 2. Min-Heap Priority Queue (stores (priority, value) 16-byte entries)
+// ============================================================================
+// Header (24 bytes): +0 data, +8 len, +16 cap
+
+fn pq_new(h: int, init_cap: int) -> int {
+    let cap: int = init_cap;
+    if (cap < 8) { cap = 8; }
+    let pq: int = heap_alloc(h, 24);
+    if (pq == 0) { return 0; }
+    let data: int = heap_alloc(h, cap * 16);
+    if (data == 0) {
+        heap_free(h, pq);
+        return 0;
+    }
+    store64(pq + 0, data);
+    store64(pq + 8, 0);
+    store64(pq + 16, cap);
+    return pq;
+}
+
+fn pq_free(h: int, pq: int) {
+    if (pq == 0) { return; }
+    let data: int = load64(pq + 0);
+    if (data != 0) { heap_free(h, data); }
+    heap_free(h, pq);
+}
+
+fn pq_len(pq: int) -> int {
+    return load64(pq + 8);
+}
+
+fn pq_push(h: int, pq: int, prio: int, val: int) -> int {
+    let len: int = load64(pq + 8);
+    let cap: int = load64(pq + 16);
+    let data: int = load64(pq + 0);
+    if (len >= cap) {
+        let ncap: int = cap * 2;
+        let ndata: int = heap_realloc(h, data, ncap * 16);
+        if (ndata == 0) { return 0; }
+        data = ndata;
+        store64(pq + 0, data);
+        store64(pq + 16, ncap);
+    }
+    let idx: int = len;
+    while (idx > 0) {
+        let parent: int = (idx - 1) >> 1;
+        let pp: int = load64(data + parent * 16);
+        if (prio >= pp) { break; }
+        store64(data + idx * 16,     pp);
+        store64(data + idx * 16 + 8, load64(data + parent * 16 + 8));
+        idx = parent;
+    }
+    store64(data + idx * 16,     prio);
+    store64(data + idx * 16 + 8, val);
+    store64(pq + 8, len + 1);
+    return 1;
+}
+
+fn pq_pop(pq: int, out_prio: int, out_val: int) -> int {
+    let len: int = load64(pq + 8);
+    if (len <= 0) { return 0; }
+    let data: int = load64(pq + 0);
+    if (out_prio != 0) { store64(out_prio, load64(data + 0)); }
+    if (out_val  != 0) { store64(out_val,  load64(data + 8)); }
+    len = len - 1;
+    store64(pq + 8, len);
+    if (len == 0) { return 1; }
+    let lp: int = load64(data + len * 16);
+    let lv: int = load64(data + len * 16 + 8);
+    let idx: int = 0;
+    while (1) {
+        let left: int = idx * 2 + 1;
+        if (left >= len) { break; }
+        let best: int = left;
+        let bp: int = load64(data + left * 16);
+        let right: int = left + 1;
+        if (right < len) {
+            let rp: int = load64(data + right * 16);
+            if (rp < bp) {
+                best = right;
+                bp = rp;
+            }
+        }
+        if (lp <= bp) { break; }
+        store64(data + idx * 16,     bp);
+        store64(data + idx * 16 + 8, load64(data + best * 16 + 8));
+        idx = best;
+    }
+    store64(data + idx * 16,     lp);
+    store64(data + idx * 16 + 8, lv);
+    return 1;
+}
+
+// ============================================================================
+// 3. BitSet (hardware popcnt64-accelerated)
+// ============================================================================
+// Header (24 bytes): +0 words_ptr, +8 nbits, +16 nwords
+
+fn bitset_new(h: int, nbits: int) -> int {
+    if (nbits <= 0) { return 0; }
+    let nwords: int = (nbits + 63) >> 6;
+    let bs: int = heap_alloc(h, 24);
+    if (bs == 0) { return 0; }
+    let words: int = heap_alloc(h, nwords * 8);
+    if (words == 0) {
+        heap_free(h, bs);
+        return 0;
+    }
+    mem_fill64(words, nwords, 0);
+    store64(bs + 0, words);
+    store64(bs + 8, nbits);
+    store64(bs + 16, nwords);
+    return bs;
+}
+
+fn bitset_free(h: int, bs: int) {
+    if (bs == 0) { return; }
+    let words: int = load64(bs + 0);
+    if (words != 0) { heap_free(h, words); }
+    heap_free(h, bs);
+}
+
+fn bitset_set(bs: int, idx: int) {
+    if (idx < 0 || idx >= load64(bs + 8)) { return; }
+    let wptr: int = load64(bs + 0) + (idx >> 6) * 8;
+    store64(wptr, load64(wptr) | (1 << (idx & 63)));
+}
+
+fn bitset_clear(bs: int, idx: int) {
+    if (idx < 0 || idx >= load64(bs + 8)) { return; }
+    let wptr: int = load64(bs + 0) + (idx >> 6) * 8;
+    store64(wptr, load64(wptr) & (~(1 << (idx & 63))));
+}
+
+fn bitset_test(bs: int, idx: int) -> int {
+    if (idx < 0 || idx >= load64(bs + 8)) { return 0; }
+    let w: int = load64(load64(bs + 0) + (idx >> 6) * 8);
+    return (w >>> (idx & 63)) & 1;
+}
+
+fn bitset_clear_all(bs: int) {
+    mem_fill64(load64(bs + 0), load64(bs + 16), 0);
+}
+
+fn bitset_count(bs: int) -> int {
+    let words: int = load64(bs + 0);
+    let nwords: int = load64(bs + 16);
+    let total: int = 0;
+    for (let i: int = 0; i < nwords; i = i + 1) {
+        total = total + popcnt(load64(words + i * 8));
+    }
+    return total;
+}
+
+// ============================================================================
+// 4. StrMap (Open-Addressing String -> Int64 HashMap)
+// ============================================================================
+// Header (32 bytes): +0 slots_ptr, +8 len, +16 cap (pow2), +24 used (incl tombstones)
+// Each slot (32 bytes): +0 state (0=empty, 1=live, 2=tombstone), +8 hash, +16 key_str, +24 val
+// Note: StrMap copies key bytes into heap-owned length-prefixed strings so callers
+// can reuse temporary key buffers safely.
+
+fn strmap_dup_str(h: int, s: int) -> int {
+    let n: int = str_len(s);
+    let raw: int = heap_alloc(h, n + 9);
+    if (raw == 0) { return 0; }
+    if (n >= 65534) {
+        store16(raw, 65534);
+        store32(raw + 2, n);
+        store16(raw + 6, 65535);
+    } else {
+        store32(raw + 2, 0);
+        store16(raw + 6, n);
+    }
+    if (n > 0) { mem_copy(raw + 8, s, n); }
+    store8(raw + 8 + n, 0);
+    return raw + 8;
+}
+
+fn strmap_new(h: int, init_cap: int) -> int {
+    let cap: int = 16;
+    while (cap < init_cap && cap < 0x4000000) {
+        cap = cap * 2;
+    }
+    let m: int = heap_alloc(h, 32);
+    if (m == 0) { return 0; }
+    let slots: int = heap_alloc(h, cap * 32);
+    if (slots == 0) {
+        heap_free(h, m);
+        return 0;
+    }
+    mem_fill64(slots, cap * 4, 0);
+    store64(m + 0, slots);
+    store64(m + 8, 0);
+    store64(m + 16, cap);
+    store64(m + 24, 0);
+    return m;
+}
+
+fn strmap_free(h: int, m: int) {
+    if (m == 0) { return; }
+    let slots: int = load64(m + 0);
+    let cap: int = load64(m + 16);
+    if (slots != 0) {
+        for (let i: int = 0; i < cap; i = i + 1) {
+            if (load64(slots + i * 32) == 1) {
+                let kp: int = load64(slots + i * 32 + 16);
+                if (kp != 0) { heap_free(h, kp - 8); }
+            }
+        }
+        heap_free(h, slots);
+    }
+    heap_free(h, m);
+}
+
+fn strmap_len(m: int) -> int {
+    return load64(m + 8);
+}
+
+fn strmap_key_eq(a: int, b: int) -> int {
+    let la: int = str_len(a);
+    let lb: int = str_len(b);
+    if (la != lb) { return 0; }
+    if (la == 0) { return 1; }
+    return (mem_cmp(a, b, la) == 0) ? 1 : 0;
+}
+
+fn strmap_rehash(h: int, m: int, ncap: int) -> int {
+    let old_slots: int = load64(m + 0);
+    let old_cap: int = load64(m + 16);
+    let nslots: int = heap_alloc(h, ncap * 32);
+    if (nslots == 0) { return 0; }
+    mem_fill64(nslots, ncap * 4, 0);
+    let mask: int = ncap - 1;
+    let live: int = 0;
+    for (let i: int = 0; i < old_cap; i = i + 1) {
+        let sp: int = old_slots + i * 32;
+        if (load64(sp) == 1) {
+            let hv: int = load64(sp + 8);
+            let kp: int = load64(sp + 16);
+            let val: int = load64(sp + 24);
+            let idx: int = hv & mask;
+            while (load64(nslots + idx * 32) == 1) {
+                idx = (idx + 1) & mask;
+            }
+            let dp: int = nslots + idx * 32;
+            store64(dp + 0, 1);
+            store64(dp + 8, hv);
+            store64(dp + 16, kp);
+            store64(dp + 24, val);
+            live = live + 1;
+        }
+    }
+    heap_free(h, old_slots);
+    store64(m + 0, nslots);
+    store64(m + 8, live);
+    store64(m + 16, ncap);
+    store64(m + 24, live);
+    return 1;
+}
+
+fn strmap_put(h: int, m: int, key: int, val: int) -> int {
+    let used: int = load64(m + 24);
+    let cap: int = load64(m + 16);
+    if ((used + 1) * 10 >= cap * 7) {
+        let ncap: int = cap;
+        if (load64(m + 8) * 2 >= cap) { ncap = cap * 2; }
+        if (strmap_rehash(h, m, ncap) == 0) { return 0; }
+        cap = load64(m + 16);
+    }
+    let klen: int = str_len(key);
+    let hv: int = hash64_bytes(key, klen);
+    let slots: int = load64(m + 0);
+    let mask: int = cap - 1;
+    let idx: int = hv & mask;
+    let first_tomb: int = -1;
+    while (1) {
+        let sp: int = slots + idx * 32;
+        let st: int = load64(sp);
+        if (st == 0) {
+            let target: int = (first_tomb >= 0) ? first_tomb : idx;
+            let tp: int = slots + target * 32;
+            let kcopy: int = strmap_dup_str(h, key);
+            if (kcopy == 0) { return 0; }
+            store64(tp + 0, 1);
+            store64(tp + 8, hv);
+            store64(tp + 16, kcopy);
+            store64(tp + 24, val);
+            store64(m + 8, load64(m + 8) + 1);
+            if (first_tomb < 0) {
+                store64(m + 24, load64(m + 24) + 1);
+            }
+            return 1;
+        }
+        if (st == 1 && load64(sp + 8) == hv && strmap_key_eq(load64(sp + 16), key) != 0) {
+            store64(sp + 24, val);
+            return 1;
+        }
+        if (st == 2 && first_tomb < 0) {
+            first_tomb = idx;
+        }
+        idx = (idx + 1) & mask;
+    }
+    return 0;
+}
+
+fn strmap_get(m: int, key: int, out_val: int) -> int {
+    let klen: int = str_len(key);
+    let hv: int = hash64_bytes(key, klen);
+    let slots: int = load64(m + 0);
+    let cap: int = load64(m + 16);
+    let mask: int = cap - 1;
+    let idx: int = hv & mask;
+    let probed: int = 0;
+    while (probed < cap) {
+        let sp: int = slots + idx * 32;
+        let st: int = load64(sp);
+        if (st == 0) { return 0; }
+        if (st == 1 && load64(sp + 8) == hv && strmap_key_eq(load64(sp + 16), key) != 0) {
+            if (out_val != 0) { store64(out_val, load64(sp + 24)); }
+            return 1;
+        }
+        idx = (idx + 1) & mask;
+        probed = probed + 1;
+    }
+    return 0;
+}
+
+fn strmap_del(h: int, m: int, key: int) -> int {
+    let klen: int = str_len(key);
+    let hv: int = hash64_bytes(key, klen);
+    let slots: int = load64(m + 0);
+    let cap: int = load64(m + 16);
+    let mask: int = cap - 1;
+    let idx: int = hv & mask;
+    let probed: int = 0;
+    while (probed < cap) {
+        let sp: int = slots + idx * 32;
+        let st: int = load64(sp);
+        if (st == 0) { return 0; }
+        if (st == 1 && load64(sp + 8) == hv && strmap_key_eq(load64(sp + 16), key) != 0) {
+            let kp: int = load64(sp + 16);
+            if (kp != 0) { heap_free(h, kp - 8); }
+            store64(sp + 0, 2);
+            store64(sp + 16, 0);
+            store64(sp + 24, 0);
+            store64(m + 8, load64(m + 8) - 1);
+            return 1;
+        }
+        idx = (idx + 1) & mask;
+        probed = probed + 1;
+    }
+    return 0;
+}
+
+// ============================================================================
+// 5. Generic Array Algorithms (Introsort, Bounds, Reverse, Deduplicate)
+// ============================================================================
+
+fn lower_bound64(arr: int, n: int, target: int) -> int {
+    let lo: int = 0;
+    let hi: int = n;
+    while (lo < hi) {
+        let mid: int = lo + ((hi - lo) >> 1);
+        if (load64(arr + mid * 8) < target) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+fn upper_bound64(arr: int, n: int, target: int) -> int {
+    let lo: int = 0;
+    let hi: int = n;
+    while (lo < hi) {
+        let mid: int = lo + ((hi - lo) >> 1);
+        if (load64(arr + mid * 8) <= target) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+fn reverse64(arr: int, n: int) {
+    let lo: int = 0;
+    let hi: int = n - 1;
+    while (lo < hi) {
+        let a: int = load64(arr + lo * 8);
+        let b: int = load64(arr + hi * 8);
+        store64(arr + lo * 8, b);
+        store64(arr + hi * 8, a);
+        lo = lo + 1;
+        hi = hi - 1;
+    }
+}
+
+fn is_sorted64(arr: int, n: int) -> int {
+    for (let i: int = 1; i < n; i = i + 1) {
+        if (load64(arr + i * 8) < load64(arr + (i - 1) * 8)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+fn unique64(arr: int, n: int) -> int {
+    if (n <= 1) { return n; }
+    let w: int = 1;
+    let prev: int = load64(arr);
+    for (let r: int = 1; r < n; r = r + 1) {
+        let v: int = load64(arr + r * 8);
+        if (v != prev) {
+            store64(arr + w * 8, v);
+            w = w + 1;
+            prev = v;
+        }
+    }
+    return w;
+}
+
+fn insertion_sort64(arr: int, lo: int, hi: int) {
+    for (let i: int = lo + 1; i <= hi; i = i + 1) {
+        let key: int = load64(arr + i * 8);
+        let j: int = i - 1;
+        while (j >= lo && load64(arr + j * 8) > key) {
+            store64(arr + (j + 1) * 8, load64(arr + j * 8));
+            j = j - 1;
+        }
+        store64(arr + (j + 1) * 8, key);
+    }
+}
+
+// Iterative Introsort (median-of-3 quicksort + insertion cutoff + heapsort fallback).
+// Guaranteed O(N log N) worst-case time and O(log N) stack space.
+fn sort64(arr: int, n: int) {
+    if (n <= 1) { return; }
+    if (n <= 24) {
+        insertion_sort64(arr, 0, n - 1);
+        return;
+    }
+    let stk_lo: int[64];
+    let stk_hi: int[64];
+    let stk_dl: int[64];
+    let sp: int = 0;
+    let max_depth: int = (63 - clz(n)) * 2 + 2;
+    stk_lo[0] = 0;
+    stk_hi[0] = n - 1;
+    stk_dl[0] = max_depth;
+    sp = 1;
+
+    while (sp > 0) {
+        sp = sp - 1;
+        let lo: int = stk_lo[sp];
+        let hi: int = stk_hi[sp];
+        let dl: int = stk_dl[sp];
+        while (hi - lo + 1 > 24) {
+            if (dl <= 0) {
+                heapsort64(arr + lo * 8, hi - lo + 1);
+                lo = hi + 1;
+                break;
+            }
+            dl = dl - 1;
+            let mid: int = lo + ((hi - lo) >> 1);
+            let vlo: int = load64(arr + lo * 8);
+            let vmd: int = load64(arr + mid * 8);
+            let vhi: int = load64(arr + hi * 8);
+            if (vmd < vlo) { store64(arr + lo * 8, vmd); store64(arr + mid * 8, vlo); let t: int = vlo; vlo = vmd; vmd = t; }
+            if (vhi < vlo) { store64(arr + lo * 8, vhi); store64(arr + hi * 8, vlo); let t: int = vlo; vlo = vhi; vhi = t; }
+            if (vhi < vmd) { store64(arr + mid * 8, vhi); store64(arr + hi * 8, vmd); vmd = vhi; }
+            let pivot: int = vmd;
+            let i: int = lo - 1;
+            let j: int = hi + 1;
+            while (1) {
+                i = i + 1;
+                while (load64(arr + i * 8) < pivot) { i = i + 1; }
+                j = j - 1;
+                while (load64(arr + j * 8) > pivot) { j = j - 1; }
+                if (i >= j) { break; }
+                let ti: int = load64(arr + i * 8);
+                let tj: int = load64(arr + j * 8);
+                store64(arr + i * 8, tj);
+                store64(arr + j * 8, ti);
+            }
+            // Push larger partition, loop on smaller -> O(log N) stack bound
+            if (j - lo < hi - (j + 1)) {
+                if (j + 1 < hi && sp < 64) {
+                    stk_lo[sp] = j + 1;
+                    stk_hi[sp] = hi;
+                    stk_dl[sp] = dl;
+                    sp = sp + 1;
+                }
+                hi = j;
+            } else {
+                if (lo < j && sp < 64) {
+                    stk_lo[sp] = lo;
+                    stk_hi[sp] = j;
+                    stk_dl[sp] = dl;
+                    sp = sp + 1;
+                }
+                lo = j + 1;
+            }
+        }
+        if (lo < hi) {
+            insertion_sort64(arr, lo, hi);
+        }
+    }
+}

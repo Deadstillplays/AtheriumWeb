@@ -1,0 +1,143 @@
+// log.athlib — Pure-Atherium Structured Leveled Logger
+// Supports TRACE/DEBUG/INFO/WARN/ERROR levels, ANSI colors, StrBuf capture sink, and stdout output.
+// Zero libc, 100% bounds-checked, 4-engine bit-exact.
+
+use alloc;
+use str;
+
+const LOG_TRACE: int = 0;
+const LOG_DEBUG: int = 1;
+const LOG_INFO: int  = 2;
+const LOG_WARN: int  = 3;
+const LOG_ERROR: int = 4;
+const LOG_OFF: int   = 5;
+
+// Logger layout (40 bytes):
+//   +0  min_level (int)
+//   +8  use_color (int) 0=plain, 1=ANSI colors
+//   +16 sink_sb   (int) 0=stdout via print(), non-zero=append to StrBuf
+//   +24 seq       (int) entry sequence number
+//   +32 tag_sb    (int) optional logger module tag
+
+fn log_new(h: int, min_level: int, tag: str) -> int {
+    let lg: int = heap_alloc(h, 40);
+    if (lg == 0) { return 0; }
+    let tsb: int = sb_new(h, str_len(tag) + 8);
+    if (str_len(tag) > 0) { sb_append_raw(h, tsb, tag, str_len(tag)); }
+    store64(lg, min_level);
+    store64(lg + 8, 0);
+    store64(lg + 16, 0);
+    store64(lg + 24, 0);
+    store64(lg + 32, tsb);
+    return lg;
+}
+
+fn log_free(h: int, lg: int) {
+    if (lg == 0) { return; }
+    let tsb: int = load64(lg + 32);
+    if (tsb != 0) { sb_free(h, tsb); }
+    heap_free(h, lg);
+}
+
+fn log_set_level(lg: int, lvl: int) { store64(lg, lvl); }
+fn log_set_color(lg: int, on: int)  { store64(lg + 8, on != 0 ? 1 : 0); }
+fn log_set_sink(lg: int, sb: int)   { store64(lg + 16, sb); }
+fn log_count(lg: int) -> int        { return load64(lg + 24); }
+
+fn _log_append_int(h: int, sb: int, v: int) {
+    if (v == 0) { sb_push_char(h, sb, 48); return; }
+    let n: int = v;
+    if (n < 0) { sb_push_char(h, sb, 45); n = 0 - n; }
+    let tmp: int = heap_alloc(h, 24);
+    let len: int = 0;
+    while (n > 0 && len < 22) {
+        store8(tmp + len, 48 + (n % 10));
+        n = n / 10;
+        len += 1;
+    }
+    for (let i: int = len - 1; i >= 0; i -= 1) {
+        sb_push_char(h, sb, load8(tmp + i));
+    }
+    heap_free(h, tmp);
+}
+
+fn _log_level_tag(lvl: int) -> int {
+    if (lvl == LOG_TRACE) { return str_addr("TRACE"); }
+    if (lvl == LOG_DEBUG) { return str_addr("DEBUG"); }
+    if (lvl == LOG_INFO)  { return str_addr("INFO"); }
+    if (lvl == LOG_WARN)  { return str_addr("WARN"); }
+    return str_addr("ERROR");
+}
+
+fn _log_color_code(lvl: int) -> int {
+    if (lvl == LOG_TRACE) { return str_addr("\x1b[90m"); }
+    if (lvl == LOG_DEBUG) { return str_addr("\x1b[36m"); }
+    if (lvl == LOG_INFO)  { return str_addr("\x1b[32m"); }
+    if (lvl == LOG_WARN)  { return str_addr("\x1b[33m"); }
+    return str_addr("\x1b[31m");
+}
+
+// Format and emit a log entry. Returns 1 if emitted, 0 if filtered out.
+fn log_write(h: int, lg: int, lvl: int, msg: str) -> int {
+    if (lvl < load64(lg)) { return 0; }
+    let seq: int = load64(lg + 24) + 1;
+    store64(lg + 24, seq);
+
+    let sink: int = load64(lg + 16);
+    let own: int = 0;
+    let sb: int = sink;
+    if (sb == 0) {
+        sb = sb_new(h, 128);
+        own = 1;
+    }
+
+    let col: int = load64(lg + 8);
+    if (col) {
+        let cc: int = _log_color_code(lvl);
+        sb_append_raw(h, sb, cc, str_len(cc));
+    }
+    sb_push_char(h, sb, 91); // '['
+    let ltag: int = _log_level_tag(lvl);
+    sb_append_raw(h, sb, ltag, str_len(ltag));
+    sb_push_char(h, sb, 93); // ']'
+    if (col) {
+        let rst: int = str_addr("\x1b[0m");
+        sb_append_raw(h, sb, rst, str_len(rst));
+    }
+    let tsb: int = load64(lg + 32);
+    if (tsb != 0 && sb_len(tsb) > 0) {
+        sb_push_char(h, sb, 32);
+        sb_push_char(h, sb, 91);
+        sb_append_raw(h, sb, sb_str(tsb), sb_len(tsb));
+        sb_push_char(h, sb, 93);
+    }
+    sb_push_char(h, sb, 32);
+    sb_append_raw(h, sb, msg, str_len(msg));
+    sb_push_char(h, sb, 10);
+
+    if (own) {
+        print(sb_str(sb));
+        sb_free(h, sb);
+    }
+    return 1;
+}
+
+// Emit log entry with an attached structured integer key=value field.
+fn log_kv_int(h: int, lg: int, lvl: int, msg: str, k: str, v: int) -> int {
+    if (lvl < load64(lg)) { return 0; }
+    let tmp: int = sb_new(h, 128);
+    sb_append_raw(h, tmp, msg, str_len(msg));
+    sb_push_char(h, tmp, 32);
+    sb_append_raw(h, tmp, k, str_len(k));
+    sb_push_char(h, tmp, 61);
+    _log_append_int(h, tmp, v);
+    let r: int = log_write(h, lg, lvl, sb_str(tmp));
+    sb_free(h, tmp);
+    return r;
+}
+
+fn log_trace(h: int, lg: int, msg: str) -> int { return log_write(h, lg, LOG_TRACE, msg); }
+fn log_debug(h: int, lg: int, msg: str) -> int { return log_write(h, lg, LOG_DEBUG, msg); }
+fn log_info(h: int, lg: int, msg: str)  -> int { return log_write(h, lg, LOG_INFO, msg); }
+fn log_warn(h: int, lg: int, msg: str)  -> int { return log_write(h, lg, LOG_WARN, msg); }
+fn log_error(h: int, lg: int, msg: str) -> int { return log_write(h, lg, LOG_ERROR, msg); }

@@ -1,0 +1,384 @@
+// ui_widgets.athlib — Pure-Atherium Stateful UI Widget & Interaction Toolkit
+// Renderer-agnostic immediate/hybrid UI state machine built on ui.athlib:
+//   - Hot / Active / Focus ID tracking + keyboard Tab focus cycling
+//   - Animated hover & press transitions per widget ID (0..1000 fixed-point)
+//   - Buttons, Smooth Toggle Switches, Draggable Sliders, Animated Tab Bars
+//   - Interactive Scrollbar Controller synced directly with ui_scroll_* surfaces
+//   - Toast Notification Queue (auto-dismiss with smooth slide-in & fade-out)
+//   - Delayed Tooltip Controller (hover timer + smooth alpha reveal)
+// Zero libc, 100% deterministic integer math, 4-engine bit-exact.
+
+use alloc;
+use str;
+use ui;
+
+const UIW_MAX_STATE: int  = 128; // widget IDs 0..127 track hover/toggle/tab animations
+const UIW_MAX_TOASTS: int = 8;
+
+const UIW_TOAST_INFO: int = 0;
+const UIW_TOAST_OK: int   = 1;
+const UIW_TOAST_WARN: int = 2;
+const UIW_TOAST_ERR: int  = 3;
+
+let g_uiw_inited: int = 0;
+let g_uiw_mx: int     = 0;
+let g_uiw_my: int     = 0;
+let g_uiw_down: int   = 0;
+let g_uiw_prev: int   = 0;
+let g_uiw_click: int  = 0;
+let g_uiw_rel: int    = 0;
+
+let g_uiw_hot: int    = -1;
+let g_uiw_active: int = -1;
+let g_uiw_focus: int  = -1;
+
+// Per-widget animated state arrays (int64[UIW_MAX_STATE], 0..1000)
+let g_uiw_hover_t: int  = 0; // hover fade 0..1000
+let g_uiw_toggle_t: int = 0; // toggle knob position 0..1000
+let g_uiw_tab_pos: int  = 0; // tab pill position (x1000)
+let g_uiw_tab_init: int = 0; // 1 if tab_pos initialized
+
+// Tooltip state
+let g_uiw_tip_id: int    = -1;
+let g_uiw_tip_ms: int    = 0;
+let g_uiw_tip_alpha: int = 0; // 0..1000
+let g_uiw_tip_x: int     = 0;
+let g_uiw_tip_y: int     = 0;
+
+// Toast queue: 6 qwords (48 bytes) per toast:
+//   +0 msg_sb  +8 kind  +16 age_ms  +24 dur_ms  +32 active  +40 slide1000
+let g_uiw_toasts: int    = 0;
+
+fn uiw_init(h: int) {
+    ui_init(h);
+    if (g_uiw_inited) { return; }
+    g_uiw_hover_t  = heap_alloc(h, UIW_MAX_STATE * 8);
+    g_uiw_toggle_t = heap_alloc(h, UIW_MAX_STATE * 8);
+    g_uiw_tab_pos  = heap_alloc(h, UIW_MAX_STATE * 8);
+    g_uiw_tab_init = heap_alloc(h, UIW_MAX_STATE * 8);
+    for (let i: int = 0; i < UIW_MAX_STATE; i += 1) {
+        let off: int = i * 8;
+        store64(g_uiw_hover_t + off, 0);
+        store64(g_uiw_toggle_t + off, 0);
+        store64(g_uiw_tab_pos + off, 0);
+        store64(g_uiw_tab_init + off, 0);
+    }
+    g_uiw_toasts = heap_alloc(h, UIW_MAX_TOASTS * 48);
+    for (let t: int = 0; t < UIW_MAX_TOASTS * 6; t += 1) {
+        store64(g_uiw_toasts + t * 8, 0);
+    }
+    g_uiw_inited = 1;
+}
+
+// =============================================================================
+// 1. FRAME INPUT & FOCUS LIFECYCLE
+// =============================================================================
+fn uiw_begin_frame(mx: int, my: int, mouse_down: int) {
+    g_uiw_mx = mx;
+    g_uiw_my = my;
+    g_uiw_click = (mouse_down != 0 && g_uiw_prev == 0) ? 1 : 0;
+    g_uiw_rel   = (mouse_down == 0 && g_uiw_prev != 0) ? 1 : 0;
+    g_uiw_down  = mouse_down != 0 ? 1 : 0;
+    g_uiw_prev  = g_uiw_down;
+    g_uiw_hot   = -1;
+}
+
+fn uiw_end_frame() {
+    if (!g_uiw_down) {
+        g_uiw_active = -1;
+    }
+}
+
+fn uiw_hot() -> int    { return g_uiw_hot; }
+fn uiw_active() -> int { return g_uiw_active; }
+fn uiw_focus() -> int  { return g_uiw_focus; }
+
+fn uiw_set_focus(id: int) {
+    g_uiw_focus = id;
+}
+
+fn uiw_focus_cycle(min_id: int, max_id: int, reverse: int) -> int {
+    if (max_id < min_id) { return g_uiw_focus; }
+    if (g_uiw_focus < min_id || g_uiw_focus > max_id) {
+        g_uiw_focus = reverse ? max_id : min_id;
+        return g_uiw_focus;
+    }
+    if (reverse) {
+        g_uiw_focus -= 1;
+        if (g_uiw_focus < min_id) { g_uiw_focus = max_id; }
+    } else {
+        g_uiw_focus += 1;
+        if (g_uiw_focus > max_id) { g_uiw_focus = min_id; }
+    }
+    return g_uiw_focus;
+}
+
+// Internal smooth approach for widget slot (0..1000)
+fn uiw_approach(cur: int, tgt: int, rate_hz: int, dt_ms: int) -> int {
+    let diff: int = tgt - cur;
+    if (ui_abs(diff) <= 6) { return tgt; }
+    let dt: int = ui_clamp(dt_ms, 1, 33);
+    let k: int = rate_hz * dt;
+    let alpha: int = (k * 1000) / (1000 + k);
+    if (alpha < 60)  { alpha = 60; }
+    if (alpha > 920) { alpha = 920; }
+    let step: int = (diff * alpha) / 1000;
+    if (step == 0) {
+        if (diff > 0) { step = 1; } else { step = -1; }
+    }
+    return cur + step;
+}
+
+fn uiw_hover_t(id: int) -> int {
+    if (!g_uiw_inited || id < 0 || id >= UIW_MAX_STATE) { return 0; }
+    return load64(g_uiw_hover_t + id * 8);
+}
+
+fn uiw_toggle_t(id: int) -> int {
+    if (!g_uiw_inited || id < 0 || id >= UIW_MAX_STATE) { return 0; }
+    return load64(g_uiw_toggle_t + id * 8);
+}
+
+// =============================================================================
+// 2. INTERACTIVE CONTROLS (BUTTON, TOGGLE, SLIDER, TABS, SCROLLBAR)
+// =============================================================================
+// Button: updates hot/active/hover tween and returns 1 on release inside bounds.
+fn uiw_button(id: int, x: int, y: int, w: int, h: int, dt_ms: int) -> int {
+    let over: int = ui_hit(g_uiw_mx, g_uiw_my, x, y, w, h);
+    if (over && (g_uiw_active < 0 || g_uiw_active == id)) {
+        g_uiw_hot = id;
+    }
+    if (over && g_uiw_click) {
+        g_uiw_active = id;
+        g_uiw_focus = id;
+    }
+    let clicked: int = 0;
+    if (over && g_uiw_rel && g_uiw_active == id) {
+        clicked = 1;
+    }
+    if (g_uiw_inited && id >= 0 && id < UIW_MAX_STATE) {
+        let off: int = id * 8;
+        let cur: int = load64(g_uiw_hover_t + off);
+        let tgt: int = (g_uiw_active == id) ? 1000 : (over ? 650 : 0);
+        store64(g_uiw_hover_t + off, uiw_approach(cur, tgt, 18, dt_ms));
+    }
+    return clicked;
+}
+
+// Smooth animated toggle switch: flips *val_ptr (0/1) on click, returns 1 if changed.
+fn uiw_toggle(id: int, x: int, y: int, w: int, h: int, val_ptr: int) -> int {
+    let dt: int = ui_dt_ms();
+    let clicked: int = uiw_button(id, x, y, w, h, dt);
+    let val: int = load64(val_ptr) != 0 ? 1 : 0;
+    if (clicked) {
+        val = 1 - val;
+        store64(val_ptr, val);
+    }
+    if (g_uiw_inited && id >= 0 && id < UIW_MAX_STATE) {
+        let off: int = id * 8;
+        let cur: int = load64(g_uiw_toggle_t + off);
+        let tgt: int = val * 1000;
+        store64(g_uiw_toggle_t + off, uiw_approach(cur, tgt, 20, dt));
+    }
+    return clicked;
+}
+
+// Horizontal range slider: writes integer value [min_v..max_v] to *val_ptr; returns 1 if changed.
+fn uiw_slider(id: int, x: int, y: int, w: int, h: int, min_v: int, max_v: int) -> int {
+    let over: int = ui_hit(g_uiw_mx, g_uiw_my, x - 4, y - 4, w + 8, h + 8);
+    if (over && (g_uiw_active < 0 || g_uiw_active == id)) {
+        g_uiw_hot = id;
+    }
+    if (over && g_uiw_click) {
+        g_uiw_active = id;
+        g_uiw_focus = id;
+    }
+    if (g_uiw_active == id && w > 0 && max_v > min_v) {
+        let rel: int = ui_clamp(g_uiw_mx - x, 0, w);
+        return min_v + (rel * (max_v - min_v) + w / 2) / w;
+    }
+    return min_v - 1; // sentinel: unchanged
+}
+
+fn uiw_slider_thumb_x(x: int, w: int, min_v: int, max_v: int, val: int) -> int {
+    if (max_v <= min_v || w <= 0) { return x; }
+    let v: int = ui_clamp(val, min_v, max_v);
+    return x + ((v - min_v) * w) / (max_v - min_v);
+}
+
+// Segmented tab bar: returns new tab index (0..count-1) and drives smooth sliding pill position!
+fn uiw_tabs(id: int, x: int, y: int, w: int, h: int, count: int, active_idx: int) -> int {
+    if (count <= 0 || w <= 0) { return active_idx; }
+    let cur_tab: int = ui_clamp(active_idx, 0, count - 1);
+    let cell_w: int = w / count;
+    if (ui_hit(g_uiw_mx, g_uiw_my, x, y, w, h)) {
+        g_uiw_hot = id;
+        if (g_uiw_click) {
+            let hit_i: int = ui_clamp((g_uiw_mx - x) / ui_max(1, cell_w), 0, count - 1);
+            cur_tab = hit_i;
+            g_uiw_active = id;
+            g_uiw_focus = id;
+        }
+    }
+    if (g_uiw_inited && id >= 0 && id < UIW_MAX_STATE) {
+        let off: int = id * 8;
+        let tgt: int = cur_tab * 1000;
+        if (load64(g_uiw_tab_init + off) == 0) {
+            store64(g_uiw_tab_pos + off, tgt);
+            store64(g_uiw_tab_init + off, 1);
+        } else {
+            let pos: int = load64(g_uiw_tab_pos + off);
+            store64(g_uiw_tab_pos + off, uiw_approach(pos, tgt, 22, ui_dt_ms()));
+        }
+    }
+    return cur_tab;
+}
+
+// Returns the smoothly-interpolated pixel X of the sliding active tab indicator
+fn uiw_tab_pill_x(id: int, x: int, w: int, count: int) -> int {
+    if (count <= 0 || !g_uiw_inited || id < 0 || id >= UIW_MAX_STATE) { return x; }
+    let cell_w: int = w / count;
+    let pos1000: int = load64(g_uiw_tab_pos + id * 8);
+    return x + (pos1000 * cell_w) / 1000;
+}
+
+// Interactive vertical scrollbar synced to a ui_scroll_* surface!
+// Handles thumb drag (instant sync) and track click (smooth ui_scroll_to jump).
+// Returns 1 if scroll surface was manipulated by pointer.
+fn uiw_scrollbar_v(id: int, tx: int, ty: int, tw: int, th: int, vis: int, total: int) -> int {
+    if (total <= vis || th <= 8) { return 0; }
+    let max_s: int = total - vis;
+    let over: int = ui_hit(g_uiw_mx, g_uiw_my, tx - 3, ty, tw + 6, th);
+    if (over && (g_uiw_active < 0 || g_uiw_active == id)) {
+        g_uiw_hot = id;
+    }
+    if (over && g_uiw_click) {
+        g_uiw_active = id;
+    }
+    if (g_uiw_active == id) {
+        let thumb_h: int = ui_scrollbar_thumb_h(vis, total, th, 28);
+        let npos: int = ui_scrollbar_pos_from_y(g_uiw_my, ty, th, thumb_h, max_s);
+        ui_scroll_set(id % UI_MAX_SCROLLS, npos);
+        return 1;
+    }
+    return 0;
+}
+
+// =============================================================================
+// 3. DELAYED TOOLTIP CONTROLLER
+// =============================================================================
+// Call once per frame with the hovered tooltip ID (-1 if none). Returns alpha 0..1000.
+fn uiw_tooltip_step(hover_id: int, delay_ms: int, dt_ms: int) -> int {
+    let dt: int = ui_clamp(dt_ms, 1, 33);
+    if (hover_id < 0) {
+        g_uiw_tip_id = -1;
+        g_uiw_tip_ms = 0;
+        g_uiw_tip_alpha = uiw_approach(g_uiw_tip_alpha, 0, 26, dt);
+        return g_uiw_tip_alpha;
+    }
+    if (hover_id != g_uiw_tip_id) {
+        g_uiw_tip_id = hover_id;
+        g_uiw_tip_ms = 0;
+        g_uiw_tip_x = g_uiw_mx;
+        g_uiw_tip_y = g_uiw_my;
+    } else {
+        g_uiw_tip_ms += dt;
+    }
+    if (g_uiw_tip_ms >= delay_ms) {
+        g_uiw_tip_alpha = uiw_approach(g_uiw_tip_alpha, 1000, 20, dt);
+    } else {
+        g_uiw_tip_alpha = uiw_approach(g_uiw_tip_alpha, 0, 20, dt);
+    }
+    return g_uiw_tip_alpha;
+}
+
+fn uiw_tooltip_id() -> int    { return g_uiw_tip_id; }
+fn uiw_tooltip_alpha() -> int { return g_uiw_tip_alpha; }
+
+// =============================================================================
+// 4. TOAST NOTIFICATION QUEUE (AUTO-DISMISS + EASED SLIDE & FADE)
+// =============================================================================
+fn uiw_toast_push(h: int, msg_ptr: int, kind: int, duration_ms: int) -> int {
+    if (!g_uiw_inited) { return -1; }
+    let slot: int = -1;
+    for (let i: int = 0; i < UIW_MAX_TOASTS; i += 1) {
+        if (load64(g_uiw_toasts + i * 48 + 32) == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        // Evict oldest (slot 0) and shift down
+        let old_sb: int = load64(g_uiw_toasts);
+        if (old_sb != 0) { sb_free(h, old_sb); }
+        for (let k: int = 0; k < UIW_MAX_TOASTS - 1; k += 1) {
+            mem_copy(g_uiw_toasts + k * 48, g_uiw_toasts + (k + 1) * 48, 48);
+        }
+        slot = UIW_MAX_TOASTS - 1;
+    }
+    let mlen: int = str_len(msg_ptr);
+    let sb: int = sb_new(h, mlen + 8);
+    if (mlen > 0) { sb_append_raw(h, sb, msg_ptr, mlen); }
+    let dur: int = duration_ms;
+    if (dur < 400) { dur = 2400; }
+    let base: int = g_uiw_toasts + slot * 48;
+    store64(base + 0, sb);
+    store64(base + 8, kind);
+    store64(base + 16, 0);
+    store64(base + 24, dur);
+    store64(base + 32, 1);
+    store64(base + 40, 0);
+    return slot;
+}
+
+fn uiw_toast_step_all(h: int, dt_ms: int) -> int {
+    if (!g_uiw_inited) { return 0; }
+    let dt: int = ui_clamp(dt_ms, 1, 33);
+    let active_n: int = 0;
+    for (let i: int = 0; i < UIW_MAX_TOASTS; i += 1) {
+        let base: int = g_uiw_toasts + i * 48;
+        if (load64(base + 32) == 0) { continue; }
+        let age: int = load64(base + 16) + dt;
+        let dur: int = load64(base + 24);
+        if (age >= dur) {
+            let sb: int = load64(base + 0);
+            if (sb != 0) { sb_free(h, sb); }
+            store64(base + 0, 0);
+            store64(base + 32, 0);
+            store64(base + 40, 0);
+            continue;
+        }
+        store64(base + 16, age);
+        let slide: int = 1000;
+        if (age < 200) {
+            slide = ui_ease_out_cubic((age * 1000) / 200);
+        } else if (dur - age < 220) {
+            slide = ui_ease_out_quad(((dur - age) * 1000) / 220);
+        }
+        store64(base + 40, ui_clamp(slide, 0, 1000));
+        active_n += 1;
+    }
+    return active_n;
+}
+
+fn uiw_toast_active(slot: int) -> int {
+    if (!g_uiw_inited || slot < 0 || slot >= UIW_MAX_TOASTS) { return 0; }
+    return load64(g_uiw_toasts + slot * 48 + 32);
+}
+
+fn uiw_toast_msg(slot: int) -> int {
+    if (!g_uiw_inited || slot < 0 || slot >= UIW_MAX_TOASTS) { return 0; }
+    let sb: int = load64(g_uiw_toasts + slot * 48);
+    if (sb == 0) { return 0; }
+    return sb_str(sb);
+}
+
+fn uiw_toast_kind(slot: int) -> int {
+    if (!g_uiw_inited || slot < 0 || slot >= UIW_MAX_TOASTS) { return 0; }
+    return load64(g_uiw_toasts + slot * 48 + 8);
+}
+
+fn uiw_toast_alpha(slot: int) -> int {
+    if (!g_uiw_inited || slot < 0 || slot >= UIW_MAX_TOASTS) { return 0; }
+    return load64(g_uiw_toasts + slot * 48 + 40);
+}

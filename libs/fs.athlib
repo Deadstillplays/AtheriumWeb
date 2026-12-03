@@ -1,0 +1,243 @@
+// fs.athlib — Pure-Atherium Path, Filesystem, CLI & Environment Library (v0.20.0)
+// Built on Atherium's capability-gated file/dir/arg/env syscalls + StrBuf.
+// Zero libc, 100% 4-engine bit-identical across VM-Ref, VM-Threaded, VM-JIT, Native.
+
+use alloc;
+use str;
+
+// ============================================================================
+// 1. Safe Path Manipulation (incl. directory-traversal guard)
+// ============================================================================
+
+// Returns 1 if `p` contains a NUL byte or a ".." path segment (traversal risk).
+fn path_has_traversal(p: int) -> int {
+    let n: int = str_len(p);
+    let i: int = 0;
+    while (i < n) {
+        let c: int = load8(p + i);
+        if (c == 0) { return 1; }
+        i = i + 1;
+    }
+    let seg_start: int = 0;
+    i = 0;
+    while (i <= n) {
+        let is_sep: int = (i == n) ? 1 : ((load8(p + i) == 47 || load8(p + i) == 92) ? 1 : 0);
+        if (is_sep != 0) {
+            let slen: int = i - seg_start;
+            if (slen == 2 && load8(p + seg_start) == 46 && load8(p + seg_start + 1) == 46) {
+                return 1;
+            }
+            seg_start = i + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Returns byte offset of the basename inside `p` (after last '/' or '\').
+fn path_basename_off(p: int) -> int {
+    let n: int = str_len(p);
+    let i: int = n - 1;
+    while (i >= 0) {
+        let c: int = load8(p + i);
+        if (c == 47 || c == 92) {
+            return i + 1;
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+
+// Returns byte length of the directory prefix (0 if no separator, 1 for "/foo").
+fn path_dirname_len(p: int) -> int {
+    let boff: int = path_basename_off(p);
+    if (boff == 0) { return 0; }
+    if (boff == 1) { return 1; }
+    return boff - 1;
+}
+
+// Returns byte offset of the last '.' in the basename, or -1 if no extension.
+fn path_ext_off(p: int) -> int {
+    let n: int = str_len(p);
+    let boff: int = path_basename_off(p);
+    let i: int = n - 1;
+    while (i > boff) {
+        if (load8(p + i) == 46) {
+            return i;
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+// Join `a` and `b` into a newly allocated StrBuf (normalizing duplicate '/' boundary).
+fn path_join_sb(h: int, a: int, b: int) -> int {
+    let la: int = str_len(a);
+    let lb: int = str_len(b);
+    let sb: int = sb_new(h, la + lb + 4);
+    if (sb == 0) { return 0; }
+    if (lb > 0 && (load8(b) == 47 || load8(b) == 92)) {
+        // `b` is absolute: overrides `a`
+        sb_append(h, sb, b);
+        return sb;
+    }
+    if (la > 0) {
+        sb_append(h, sb, a);
+        let last: int = load8(a + la - 1);
+        if (lb > 0 && last != 47 && last != 92) {
+            sb_push_char(h, sb, 47);
+        }
+    }
+    if (lb > 0) {
+        sb_append(h, sb, b);
+    }
+    return sb;
+}
+
+// ============================================================================
+// 2. High-Level Filesystem Helpers (requires --allow-io when reading/writing)
+// ============================================================================
+
+fn fs_exists(path: int) -> int {
+    let st: u8[64];
+    let sp: int = st;
+    let rc: int = file_stat(path, sp);
+    return (rc == 0) ? 1 : 0;
+}
+
+// Read entire file into a new StrBuf. Returns StrBuf handle or 0 on error.
+fn fs_read_all(h: int, path: int) -> int {
+    let sz: int = file_size(path);
+    if (sz < 0) { return 0; }
+    let sb: int = sb_new(h, sz + 1);
+    if (sb == 0) { return 0; }
+    if (sz == 0) { return sb; }
+    let buf: int = load64(sb);
+    let n: int = file_read(path, buf + 8, sz);
+    if (n < 0) {
+        sb_free(h, sb);
+        return 0;
+    }
+    store8(buf + 8 + n, 0);
+    sb_write_hdr(buf, n);
+    store64(sb + 8, n);
+    return sb;
+}
+
+// Write raw buffer `[ptr, ptr+len)` to `path` (create/truncate). Returns bytes written or < 0.
+fn fs_write_all(path: int, ptr: int, len: int) -> int {
+    if (len < 0) { return -1; }
+    return file_write(path, ptr, len, 0);
+}
+
+// Write an Atherium strptr to `path`. Returns bytes written or < 0.
+fn fs_write_str(path: int, s: int) -> int {
+    return file_write(path, s, str_len(s), 0);
+}
+
+// Copy file `src_path` -> `dst_path`. Returns bytes copied or < 0 on error.
+fn fs_copy(h: int, src_path: int, dst_path: int) -> int {
+    let sb: int = fs_read_all(h, src_path);
+    if (sb == 0) { return -1; }
+    let n: int = sb_len(sb);
+    let rc: int = file_write(dst_path, sb_str(sb), n, 0);
+    sb_free(h, sb);
+    return rc;
+}
+
+// Create directory and any missing parent directories (like `mkdir -p`).
+fn fs_mkdir_p(h: int, path: int) -> int {
+    let n: int = str_len(path);
+    if (n <= 0) { return -1; }
+    let sb: int = sb_new(h, n + 4);
+    if (sb == 0) { return -1; }
+    for (let i: int = 0; i < n; i = i + 1) {
+        let c: int = load8(path + i);
+        sb_push_char(h, sb, c);
+        if ((c == 47 || c == 92) && i > 0) {
+            dir_make(sb_str(sb));
+        }
+    }
+    let rc: int = dir_make(sb_str(sb));
+    let ok: int = (rc == 0 || fs_exists(sb_str(sb)) != 0) ? 0 : rc;
+    sb_free(h, sb);
+    return ok;
+}
+
+// ============================================================================
+// 3. CLI Argument & Environment Variable Helpers
+// ============================================================================
+
+// Return 1 if `flag_str` (e.g. "--verbose") appears in argv.
+fn cli_has_flag(h: int, flag_str: int) -> int {
+    let argc: int = arg_count();
+    let flen: int = str_len(flag_str);
+    let buf: int = heap_alloc(h, flen + 16);
+    if (buf == 0) { return 0; }
+    let found: int = 0;
+    for (let i: int = 0; i < argc; i = i + 1) {
+        let n: int = arg_get(i, buf, flen + 8);
+        if (n == flen && (flen == 0 || mem_cmp(buf, flag_str, flen) == 0)) {
+            found = 1;
+            break;
+        }
+    }
+    heap_free(h, buf);
+    return found;
+}
+
+// Parse `--opt VALUE` or `--opt=VALUE` from argv. Returns new StrBuf or 0 if not present.
+fn cli_get_opt(h: int, opt_str: int) -> int {
+    let argc: int = arg_count();
+    let olen: int = str_len(opt_str);
+    let cap: int = 4096;
+    let buf: int = heap_alloc(h, cap);
+    if (buf == 0) { return 0; }
+    let res: int = 0;
+    for (let i: int = 0; i < argc; i = i + 1) {
+        let n: int = arg_get(i, buf, cap);
+        if (n == olen && mem_cmp(buf, opt_str, olen) == 0) {
+            if (i + 1 < argc) {
+                let vn: int = arg_get(i + 1, buf, cap);
+                if (vn >= 0) {
+                    res = sb_new(h, vn + 4);
+                    if (res != 0) { sb_append_raw(h, res, buf, vn); }
+                }
+            }
+            break;
+        }
+        if (n > olen && mem_cmp(buf, opt_str, olen) == 0 && load8(buf + olen) == 61) {
+            let vlen: int = n - (olen + 1);
+            res = sb_new(h, vlen + 4);
+            if (res != 0) { sb_append_raw(h, res, buf + olen + 1, vlen); }
+            break;
+        }
+    }
+    heap_free(h, buf);
+    return res;
+}
+
+// Parse integer option `--opt 123` or `--opt=123`, returning `default_val` if absent.
+fn cli_get_int(h: int, opt_str: int, default_val: int) -> int {
+    let sb: int = cli_get_opt(h, opt_str);
+    if (sb == 0) { return default_val; }
+    let v: int = str_to_int(sb_str(sb));
+    sb_free(h, sb);
+    return v;
+}
+
+// Read environment variable `name_str` into a new StrBuf. Returns 0 if unset.
+fn env_read_sb(h: int, name_str: int) -> int {
+    let cap: int = 4096;
+    let buf: int = heap_alloc(h, cap);
+    if (buf == 0) { return 0; }
+    let n: int = env_get(name_str, buf, cap);
+    if (n < 0) {
+        heap_free(h, buf);
+        return 0;
+    }
+    let sb: int = sb_new(h, n + 4);
+    if (sb != 0) { sb_append_raw(h, sb, buf, n); }
+    heap_free(h, buf);
+    return sb;
+}

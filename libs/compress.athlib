@@ -1,0 +1,161 @@
+// compress.athlib — Pure-Atherium Lossless Compression (LZATH Block Codec + Adler32)
+// Format ("LZAT" header = 12 bytes):
+//   +0  magic[4]     "LZAT" (0x54415A4C)
+//   +4  orig_len     u32
+//   +8  adler32      u32
+//   +12 stream of tokens:
+//       byte b:
+//         if (b & 0x80) == 0: literal run of (b + 1) bytes (1..128)
+//         if (b & 0x80) != 0: match: len = (b & 0x7F) + 3 (3..130), next 2 bytes = u16LE dist (1..65535)
+// Zero libc, bounds-checked, 100% 4-engine bit-exact.
+
+use alloc;
+
+const LZAT_MAGIC: int = 0x54415A4C; // "LZAT"
+const LZAT_HDR: int   = 12;
+
+fn adler32(ptr: int, len: int) -> int {
+    let a: int = 1;
+    let b: int = 0;
+    for (let i: int = 0; i < len; i += 1) {
+        a = (a + (load8(ptr + i) & 255)) % 65521;
+        b = (b + a) % 65521;
+    }
+    return ((b << 16) | a) & 0xFFFFFFFF;
+}
+
+fn lz_wr_u32(p: int, v: int) {
+    store8(p,     v & 255);
+    store8(p + 1, (v >> 8) & 255);
+    store8(p + 2, (v >> 16) & 255);
+    store8(p + 3, (v >> 24) & 255);
+}
+
+fn lz_rd_u32(p: int) -> int {
+    return (load8(p) & 255)
+        | ((load8(p + 1) & 255) << 8)
+        | ((load8(p + 2) & 255) << 16)
+        | ((load8(p + 3) & 255) << 24);
+}
+
+// Compress src[0..slen) into dst[0..dcap). Returns compressed length, or -1 if dcap too small.
+fn lz_compress(h: int, src: int, slen: int, dst: int, dcap: int) -> int {
+    if (slen < 0 || dcap < LZAT_HDR) { return -1; }
+    lz_wr_u32(dst + 0, LZAT_MAGIC);
+    lz_wr_u32(dst + 4, slen);
+    lz_wr_u32(dst + 8, adler32(src, slen));
+    if (slen == 0) { return LZAT_HDR; }
+
+    // 4096-entry hash table (stores last position + 1 for 3-byte trigram)
+    let htab: int = heap_alloc(h, 4096 * 4);
+    if (htab == 0) { return -1; }
+    mem_fill(htab, 4096 * 4, 0);
+
+    let out: int = LZAT_HDR;
+    let lit_start: int = 0;
+    let i: int = 0;
+
+    while (i < slen) {
+        let best_len: int = 0;
+        let best_dist: int = 0;
+        if (i + 3 <= slen) {
+            let b0: int = load8(src + i) & 255;
+            let b1: int = load8(src + i + 1) & 255;
+            let b2: int = load8(src + i + 2) & 255;
+            let hidx: int = ((b0 * 2654435761 ^ (b1 << 8) ^ (b2 << 16)) >> 12) & 4095;
+            let prev: int = (load32(htab + hidx * 4) & 0xFFFFFFFF) - 1;
+            store32(htab + hidx * 4, i + 1);
+            if (prev >= 0) {
+                let dist: int = i - prev;
+                if (dist >= 1 && dist <= 65535) {
+                    let mlen: int = 0;
+                    let lim: int = slen - i;
+                    if (lim > 130) { lim = 130; }
+                    while (mlen < lim && load8(src + prev + mlen) == load8(src + i + mlen)) {
+                        mlen += 1;
+                    }
+                    if (mlen >= 4) {
+                        best_len = mlen;
+                        best_dist = dist;
+                    }
+                }
+            }
+        }
+
+        if (best_len >= 4) {
+            // Flush pending literals in chunks of <= 128
+            let lp: int = lit_start;
+            while (lp < i) {
+                let chunk: int = i - lp;
+                if (chunk > 128) { chunk = 128; }
+                if (out + 1 + chunk > dcap) { heap_free(h, htab); return -1; }
+                store8(dst + out, chunk - 1);
+                mem_copy(dst + out + 1, src + lp, chunk);
+                out += 1 + chunk;
+                lp += chunk;
+            }
+            if (out + 3 > dcap) { heap_free(h, htab); return -1; }
+            store8(dst + out, 128 | (best_len - 3));
+            store8(dst + out + 1, best_dist & 255);
+            store8(dst + out + 2, (best_dist >> 8) & 255);
+            out += 3;
+            i += best_len;
+            lit_start = i;
+        } else {
+            i += 1;
+        }
+    }
+
+    // Flush trailing literals
+    let lp2: int = lit_start;
+    while (lp2 < slen) {
+        let chunk2: int = slen - lp2;
+        if (chunk2 > 128) { chunk2 = 128; }
+        if (out + 1 + chunk2 > dcap) { heap_free(h, htab); return -1; }
+        store8(dst + out, chunk2 - 1);
+        mem_copy(dst + out + 1, src + lp2, chunk2);
+        out += 1 + chunk2;
+        lp2 += chunk2;
+    }
+
+    heap_free(h, htab);
+    return out;
+}
+
+// Decompress LZAT stream src[0..slen) into dst[0..dcap).
+// Verifies header magic, bounds, exact output length, and Adler32 checksum.
+// Returns decompressed byte count, or -1 on corruption / buffer too small.
+fn lz_decompress(src: int, slen: int, dst: int, dcap: int) -> int {
+    if (slen < LZAT_HDR) { return -1; }
+    if (lz_rd_u32(src + 0) != LZAT_MAGIC) { return -1; }
+    let orig: int = lz_rd_u32(src + 4);
+    let expect_sum: int = lz_rd_u32(src + 8);
+    if (orig < 0 || orig > dcap) { return -1; }
+
+    let ip: int = LZAT_HDR;
+    let op: int = 0;
+    while (ip < slen) {
+        let tok: int = load8(src + ip) & 255;
+        ip += 1;
+        if ((tok & 128) == 0) {
+            let n: int = tok + 1;
+            if (ip + n > slen || op + n > orig) { return -1; }
+            mem_copy(dst + op, src + ip, n);
+            ip += n;
+            op += n;
+        } else {
+            if (ip + 2 > slen) { return -1; }
+            let mlen: int = (tok & 127) + 3;
+            let dist: int = (load8(src + ip) & 255) | ((load8(src + ip + 1) & 255) << 8);
+            ip += 2;
+            if (dist <= 0 || dist > op || op + mlen > orig) { return -1; }
+            for (let k: int = 0; k < mlen; k += 1) {
+                store8(dst + op + k, load8(dst + op - dist + k));
+            }
+            op += mlen;
+        }
+    }
+    if (op != orig) { return -1; }
+    if (adler32(dst, orig) != expect_sum) { return -1; }
+    return orig;
+}

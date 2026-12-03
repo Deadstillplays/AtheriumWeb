@@ -1,0 +1,154 @@
+// template.athlib — Pure-Atherium Fast String Template Renderer
+// Renders {{key}} placeholders, {{key|default}} fallbacks, and \{{ literal escapes into StrBuf.
+// Zero libc, 100% bounds-checked, 4-engine bit-exact.
+
+use alloc;
+use str;
+
+// TplCtx layout (32 bytes):
+//   +0  count (int)
+//   +8  cap   (int)
+//   +16 keys  (int) array of StrBuf
+//   +24 vals  (int) array of StrBuf
+
+fn tpl_new(h: int) -> int {
+    let cap: int = 64;
+    let ctx: int = heap_alloc(h, 32);
+    if (ctx == 0) { return 0; }
+    store64(ctx, 0);
+    store64(ctx + 8, cap);
+    store64(ctx + 16, heap_alloc(h, cap * 8));
+    store64(ctx + 24, heap_alloc(h, cap * 8));
+    return ctx;
+}
+
+fn tpl_free(h: int, ctx: int) {
+    if (ctx == 0) { return; }
+    let n: int = load64(ctx);
+    let ka: int = load64(ctx + 16);
+    let va: int = load64(ctx + 24);
+    for (let i: int = 0; i < n; i += 1) {
+        sb_free(h, load64(ka + i * 8));
+        sb_free(h, load64(va + i * 8));
+    }
+    heap_free(h, ka);
+    heap_free(h, va);
+    heap_free(h, ctx);
+}
+
+fn _tpl_eq(sb: int, p: int, l: int) -> int {
+    if (sb_len(sb) != l) { return 0; }
+    let sp: int = sb_str(sb);
+    for (let i: int = 0; i < l; i += 1) {
+        if (load8(sp + i) != load8(p + i)) { return 0; }
+    }
+    return 1;
+}
+
+fn tpl_set_raw(h: int, ctx: int, kp: int, kl: int, vp: int, vl: int) {
+    let n: int = load64(ctx);
+    let ka: int = load64(ctx + 16);
+    let va: int = load64(ctx + 24);
+    for (let i: int = 0; i < n; i += 1) {
+        if (_tpl_eq(load64(ka + i * 8), kp, kl)) {
+            let vsb: int = load64(va + i * 8);
+            sb_clear(vsb);
+            if (vl > 0) { sb_append_raw(h, vsb, vp, vl); }
+            return;
+        }
+    }
+    let cap: int = load64(ctx + 8);
+    if (n >= cap) { return; }
+    let ksb: int = sb_new(h, kl + 8);
+    let vsb: int = sb_new(h, vl + 8);
+    if (kl > 0) { sb_append_raw(h, ksb, kp, kl); }
+    if (vl > 0) { sb_append_raw(h, vsb, vp, vl); }
+    store64(ka + n * 8, ksb);
+    store64(va + n * 8, vsb);
+    store64(ctx, n + 1);
+}
+
+fn tpl_set(h: int, ctx: int, key: str, val: str) {
+    tpl_set_raw(h, ctx, key, str_len(key), val, str_len(val));
+}
+
+fn tpl_set_int(h: int, ctx: int, key: str, val: int) {
+    let sb: int = sb_new(h, 24);
+    if (val == 0) {
+        sb_push_char(h, sb, 48);
+    } else {
+        let n: int = val;
+        if (n < 0) { sb_push_char(h, sb, 45); n = 0 - n; }
+        let tmp: int = heap_alloc(h, 24);
+        let len: int = 0;
+        while (n > 0 && len < 22) {
+            store8(tmp + len, 48 + (n % 10));
+            n = n / 10;
+            len += 1;
+        }
+        for (let i: int = len - 1; i >= 0; i -= 1) {
+            sb_push_char(h, sb, load8(tmp + i));
+        }
+        heap_free(h, tmp);
+    }
+    tpl_set_raw(h, ctx, key, str_len(key), sb_str(sb), sb_len(sb));
+    sb_free(h, sb);
+}
+
+fn _tpl_lookup(ctx: int, kp: int, kl: int) -> int {
+    let n: int = load64(ctx);
+    let ka: int = load64(ctx + 16);
+    let va: int = load64(ctx + 24);
+    for (let i: int = 0; i < n; i += 1) {
+        if (_tpl_eq(load64(ka + i * 8), kp, kl)) {
+            return load64(va + i * 8);
+        }
+    }
+    return 0;
+}
+
+// Render template src[0..slen] using bindings in ctx into out_sb (clears out_sb first).
+fn tpl_render(h: int, ctx: int, src: int, slen: int, out_sb: int) {
+    sb_clear(out_sb);
+    let i: int = 0;
+    while (i < slen) {
+        // Escaped \{{ -> literal {{
+        if (load8(src + i) == 92 && i + 2 < slen && load8(src + i + 1) == 123 && load8(src + i + 2) == 123) {
+            sb_push_char(h, out_sb, 123);
+            sb_push_char(h, out_sb, 123);
+            i += 3;
+            continue;
+        }
+        if (i + 1 < slen && load8(src + i) == 123 && load8(src + i + 1) == 123) {
+            let end: int = i + 2;
+            while (end + 1 < slen && !(load8(src + end) == 125 && load8(src + end + 1) == 125)) {
+                end += 1;
+            }
+            if (end + 1 < slen && load8(src + end) == 125 && load8(src + end + 1) == 125) {
+                // Inside {{ ... }} check optional "|default"
+                let a: int = i + 2;
+                let b: int = end;
+                let pipe: int = -1;
+                for (let k: int = a; k < b; k += 1) {
+                    if (load8(src + k) == 124) { pipe = k; break; }
+                }
+                let ka: int = a;
+                let kb: int = (pipe >= 0) ? pipe : b;
+                while (ka < kb && (load8(src + ka) == 32 || load8(src + ka) == 9)) { ka += 1; }
+                while (kb > ka && (load8(src + kb - 1) == 32 || load8(src + kb - 1) == 9)) { kb -= 1; }
+                let vsb: int = _tpl_lookup(ctx, src + ka, kb - ka);
+                if (vsb != 0) {
+                    if (sb_len(vsb) > 0) { sb_append_raw(h, out_sb, sb_str(vsb), sb_len(vsb)); }
+                } else if (pipe >= 0) {
+                    let da: int = pipe + 1;
+                    let db: int = b;
+                    if (db > da) { sb_append_raw(h, out_sb, src + da, db - da); }
+                }
+                i = end + 2;
+                continue;
+            }
+        }
+        sb_push_char(h, out_sb, load8(src + i));
+        i += 1;
+    }
+}

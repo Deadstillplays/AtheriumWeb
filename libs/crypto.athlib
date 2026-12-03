@@ -1,0 +1,511 @@
+// crypto.athlib — Pure-Atherium Cryptography, Encodings & CSPRNG (v0.20.0)
+// Zero libc, zero external deps, 100% 4-engine bit-exact (VM-Ref, VM-Threaded,
+// VM-JIT, Native ELF64). Uses hardware rotr32/rotl32/rotl64/bswap32/zext32
+// and constant-time comparison (`mem_eq_ct`) + secure wiping (`mem_zero_secure`).
+
+use mem;
+
+// ============================================================================
+// 1. SHA-256 (FIPS 180-4) — Streaming + One-Shot
+// ============================================================================
+// Sha256Ctx layout (112 bytes, 8-byte aligned):
+//   +0..31   h[0..7]     (8 x u32 hash state)
+//   +32..95  buf[0..63]  (64-byte partial message block)
+//   +96      total_len   (u64 total message bytes processed)
+//   +104     buf_len     (u64 bytes currently buffered, 0..63)
+
+const CRYPTO_SHA256_CTX_SIZE: int = 112;
+
+const CRYPTO_SHA256_K: int[64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+];
+
+fn sha256_compress(ctx: int, blk: int) {
+    let w: u8[256];
+    let wp: int = w;
+    for (let t: int = 0; t < 16; t = t + 1) {
+        store32(wp + t * 4, bswap32(load32(blk + t * 4)));
+    }
+    for (let t: int = 16; t < 64; t = t + 1) {
+        let wm15: int = load32(wp + (t - 15) * 4);
+        let wm2: int  = load32(wp + (t - 2) * 4);
+        let s0: int = rotr32(wm15, 7) ^ rotr32(wm15, 18) ^ (wm15 >>> 3);
+        let s1: int = rotr32(wm2, 17) ^ rotr32(wm2, 19) ^ (wm2 >>> 10);
+        store32(wp + t * 4, zext32(load32(wp + (t - 16) * 4) + s0 + load32(wp + (t - 7) * 4) + s1));
+    }
+    let a: int = load32(ctx + 0);
+    let b: int = load32(ctx + 4);
+    let c: int = load32(ctx + 8);
+    let d: int = load32(ctx + 12);
+    let e: int = load32(ctx + 16);
+    let f: int = load32(ctx + 20);
+    let g: int = load32(ctx + 24);
+    let h: int = load32(ctx + 28);
+    for (let t: int = 0; t < 64; t = t + 1) {
+        let S1: int = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        let ch: int = (e & f) ^ ((~e & 0xFFFFFFFF) & g);
+        let tmp1: int = zext32(h + S1 + ch + load64(CRYPTO_SHA256_K + t * 8) + load32(wp + t * 4));
+        let S0: int = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        let maj: int = (a & b) ^ (a & c) ^ (b & c);
+        let tmp2: int = zext32(S0 + maj);
+        h = g; g = f; f = e; e = zext32(d + tmp1);
+        d = c; c = b; b = a; a = zext32(tmp1 + tmp2);
+    }
+    store32(ctx + 0,  zext32(load32(ctx + 0)  + a));
+    store32(ctx + 4,  zext32(load32(ctx + 4)  + b));
+    store32(ctx + 8,  zext32(load32(ctx + 8)  + c));
+    store32(ctx + 12, zext32(load32(ctx + 12) + d));
+    store32(ctx + 16, zext32(load32(ctx + 16) + e));
+    store32(ctx + 20, zext32(load32(ctx + 20) + f));
+    store32(ctx + 24, zext32(load32(ctx + 24) + g));
+    store32(ctx + 28, zext32(load32(ctx + 28) + h));
+    mem_zero_secure(wp, 256);
+}
+
+fn sha256_init(ctx: int) {
+    store32(ctx + 0,  0x6a09e667);
+    store32(ctx + 4,  0xbb67ae85);
+    store32(ctx + 8,  0x3c6ef372);
+    store32(ctx + 12, 0xa54ff53a);
+    store32(ctx + 16, 0x510e527f);
+    store32(ctx + 20, 0x9b05688c);
+    store32(ctx + 24, 0x1f83d9ab);
+    store32(ctx + 28, 0x5be0cd19);
+    store64(ctx + 96, 0);
+    store64(ctx + 104, 0);
+}
+
+fn sha256_update(ctx: int, ptr: int, len: int) {
+    if (len <= 0) { return; }
+    let total: int = load64(ctx + 96) + len;
+    store64(ctx + 96, total);
+    let blen: int = load64(ctx + 104);
+    let off: int = 0;
+    if (blen > 0) {
+        let need: int = 64 - blen;
+        let take: int = len;
+        if (take > need) { take = need; }
+        mem_copy(ctx + 32 + blen, ptr, take);
+        blen = blen + take;
+        off = off + take;
+        if (blen == 64) {
+            sha256_compress(ctx, ctx + 32);
+            blen = 0;
+        }
+    }
+    while (off + 64 <= len) {
+        sha256_compress(ctx, ptr + off);
+        off = off + 64;
+    }
+    if (off < len) {
+        let rem: int = len - off;
+        mem_copy(ctx + 32 + blen, ptr + off, rem);
+        blen = blen + rem;
+    }
+    store64(ctx + 104, blen);
+}
+
+fn sha256_final(ctx: int, out32: int) {
+    let total_bits: int = load64(ctx + 96) << 3;
+    let blen: int = load64(ctx + 104);
+    store8(ctx + 32 + blen, 0x80);
+    blen = blen + 1;
+    if (blen > 56) {
+        if (blen < 64) {
+            mem_fill(ctx + 32 + blen, 64 - blen, 0);
+        }
+        sha256_compress(ctx, ctx + 32);
+        blen = 0;
+    }
+    if (blen < 56) {
+        mem_fill(ctx + 32 + blen, 56 - blen, 0);
+    }
+    store32(ctx + 32 + 56, bswap32(zext32(total_bits >>> 32)));
+    store32(ctx + 32 + 60, bswap32(zext32(total_bits)));
+    sha256_compress(ctx, ctx + 32);
+    for (let i: int = 0; i < 8; i = i + 1) {
+        store32(out32 + i * 4, bswap32(load32(ctx + i * 4)));
+    }
+    mem_zero_secure(ctx, 112);
+}
+
+fn sha256(ptr: int, len: int, out32: int) {
+    let ctx: u8[112];
+    let cp: int = ctx;
+    sha256_init(cp);
+    sha256_update(cp, ptr, len);
+    sha256_final(cp, out32);
+}
+
+// ============================================================================
+// 2. HMAC-SHA256 (RFC 2104 / RFC 4231)
+// ============================================================================
+
+fn hmac_sha256(key: int, key_len: int, msg: int, msg_len: int, out32: int) {
+    let kblk: u8[64];
+    let ipad: u8[64];
+    let opad: u8[64];
+    let inner: u8[32];
+    let ctx: u8[112];
+    let kp: int = kblk;
+    let ip: int = ipad;
+    let op: int = opad;
+    let inp: int = inner;
+    let cp: int = ctx;
+
+    mem_fill(kp, 64, 0);
+    if (key_len > 64) {
+        sha256(key, key_len, kp);
+    } else {
+        if (key_len > 0) {
+            mem_copy(kp, key, key_len);
+        }
+    }
+    for (let i: int = 0; i < 64; i = i + 1) {
+        let kb: int = load8(kp + i);
+        store8(ip + i, kb ^ 0x36);
+        store8(op + i, kb ^ 0x5c);
+    }
+    sha256_init(cp);
+    sha256_update(cp, ip, 64);
+    sha256_update(cp, msg, msg_len);
+    sha256_final(cp, inp);
+
+    sha256_init(cp);
+    sha256_update(cp, op, 64);
+    sha256_update(cp, inp, 32);
+    sha256_final(cp, out32);
+
+    mem_zero_secure(kp, 64);
+    mem_zero_secure(ip, 64);
+    mem_zero_secure(op, 64);
+    mem_zero_secure(inp, 32);
+}
+
+fn hmac_sha256_verify(key: int, key_len: int, msg: int, msg_len: int, tag32: int) -> int {
+    let calc: u8[32];
+    let cp: int = calc;
+    hmac_sha256(key, key_len, msg, msg_len, cp);
+    let ok: int = mem_eq_ct(cp, tag32, 32);
+    mem_zero_secure(cp, 32);
+    return ok;
+}
+
+// ============================================================================
+// 3. SipHash-2-4 (Keyed 64-bit PRF / HashDoS-resistant hash)
+// ============================================================================
+
+fn siphash24(k0: int, k1: int, ptr: int, len: int) -> int {
+    let v0: int = 0x736f6d6570736575 ^ k0;
+    let v1: int = 0x646f72616e646f6d ^ k1;
+    let v2: int = 0x6c7967656e657261 ^ k0;
+    let v3: int = 0x7465646279746573 ^ k1;
+
+    let full: int = len & (~7);
+    let i: int = 0;
+    while (i < full) {
+        let m: int = load64(ptr + i);
+        v3 = v3 ^ m;
+        for (let r: int = 0; r < 2; r = r + 1) {
+            v0 = v0 + v1; v1 = rotl64(v1, 13); v1 = v1 ^ v0; v0 = rotl64(v0, 32);
+            v2 = v2 + v3; v3 = rotl64(v3, 16); v3 = v3 ^ v2;
+            v0 = v0 + v3; v3 = rotl64(v3, 21); v3 = v3 ^ v0;
+            v2 = v2 + v1; v1 = rotl64(v1, 17); v1 = v1 ^ v2; v2 = rotl64(v2, 32);
+        }
+        v0 = v0 ^ m;
+        i = i + 8;
+    }
+
+    let b: int = (len & 255) << 56;
+    let rem: int = len - full;
+    if (rem >= 7) { b = b | ((load8(ptr + full + 6) & 255) << 48); }
+    if (rem >= 6) { b = b | ((load8(ptr + full + 5) & 255) << 40); }
+    if (rem >= 5) { b = b | ((load8(ptr + full + 4) & 255) << 32); }
+    if (rem >= 4) { b = b | ((load8(ptr + full + 3) & 255) << 24); }
+    if (rem >= 3) { b = b | ((load8(ptr + full + 2) & 255) << 16); }
+    if (rem >= 2) { b = b | ((load8(ptr + full + 1) & 255) << 8); }
+    if (rem >= 1) { b = b | (load8(ptr + full) & 255); }
+
+    v3 = v3 ^ b;
+    for (let r: int = 0; r < 2; r = r + 1) {
+        v0 = v0 + v1; v1 = rotl64(v1, 13); v1 = v1 ^ v0; v0 = rotl64(v0, 32);
+        v2 = v2 + v3; v3 = rotl64(v3, 16); v3 = v3 ^ v2;
+        v0 = v0 + v3; v3 = rotl64(v3, 21); v3 = v3 ^ v0;
+        v2 = v2 + v1; v1 = rotl64(v1, 17); v1 = v1 ^ v2; v2 = rotl64(v2, 32);
+    }
+    v0 = v0 ^ b;
+    v2 = v2 ^ 0xFF;
+    for (let r: int = 0; r < 4; r = r + 1) {
+        v0 = v0 + v1; v1 = rotl64(v1, 13); v1 = v1 ^ v0; v0 = rotl64(v0, 32);
+        v2 = v2 + v3; v3 = rotl64(v3, 16); v3 = v3 ^ v2;
+        v0 = v0 + v3; v3 = rotl64(v3, 21); v3 = v3 ^ v0;
+        v2 = v2 + v1; v1 = rotl64(v1, 17); v1 = v1 ^ v2; v2 = rotl64(v2, 32);
+    }
+    return v0 ^ v1 ^ v2 ^ v3;
+}
+
+// ============================================================================
+// 4. ChaCha20 Stream Cipher (RFC 8439)
+// ============================================================================
+
+fn chacha20_qr(st: int, a: int, b: int, c: int, d: int) {
+    let va: int = load32(st + a * 4);
+    let vb: int = load32(st + b * 4);
+    let vc: int = load32(st + c * 4);
+    let vd: int = load32(st + d * 4);
+    va = zext32(va + vb); vd = rotl32(vd ^ va, 16);
+    vc = zext32(vc + vd); vb = rotl32(vb ^ vc, 12);
+    va = zext32(va + vb); vd = rotl32(vd ^ va, 8);
+    vc = zext32(vc + vd); vb = rotl32(vb ^ vc, 7);
+    store32(st + a * 4, va);
+    store32(st + b * 4, vb);
+    store32(st + c * 4, vc);
+    store32(st + d * 4, vd);
+}
+
+fn chacha20_block(key32: int, nonce12: int, counter: int, out64: int) {
+    let st: u8[64];
+    let wk: u8[64];
+    let sp: int = st;
+    let wp: int = wk;
+    store32(sp + 0,  0x61707865);
+    store32(sp + 4,  0x3320646e);
+    store32(sp + 8,  0x79622d32);
+    store32(sp + 12, 0x6b206574);
+    for (let i: int = 0; i < 8; i = i + 1) {
+        store32(sp + 16 + i * 4, load32(key32 + i * 4));
+    }
+    store32(sp + 48, zext32(counter));
+    store32(sp + 52, load32(nonce12 + 0));
+    store32(sp + 56, load32(nonce12 + 4));
+    store32(sp + 60, load32(nonce12 + 8));
+    mem_copy(wp, sp, 64);
+    for (let r: int = 0; r < 10; r = r + 1) {
+        chacha20_qr(wp, 0, 4,  8, 12);
+        chacha20_qr(wp, 1, 5,  9, 13);
+        chacha20_qr(wp, 2, 6, 10, 14);
+        chacha20_qr(wp, 3, 7, 11, 15);
+        chacha20_qr(wp, 0, 5, 10, 15);
+        chacha20_qr(wp, 1, 6, 11, 12);
+        chacha20_qr(wp, 2, 7,  8, 13);
+        chacha20_qr(wp, 3, 4,  9, 14);
+    }
+    for (let i: int = 0; i < 16; i = i + 1) {
+        store32(out64 + i * 4, zext32(load32(wp + i * 4) + load32(sp + i * 4)));
+    }
+    mem_zero_secure(sp, 64);
+    mem_zero_secure(wp, 64);
+}
+
+fn chacha20_xor(key32: int, nonce12: int, counter: int, in_ptr: int, out_ptr: int, len: int) {
+    let ks: u8[64];
+    let ksp: int = ks;
+    let off: int = 0;
+    let ctr: int = zext32(counter);
+    while (off < len) {
+        chacha20_block(key32, nonce12, ctr, ksp);
+        ctr = zext32(ctr + 1);
+        let chunk: int = len - off;
+        if (chunk > 64) { chunk = 64; }
+        let i: int = 0;
+        while (i + 8 <= chunk) {
+            store64(out_ptr + off + i, load64(in_ptr + off + i) ^ load64(ksp + i));
+            i = i + 8;
+        }
+        while (i < chunk) {
+            store8(out_ptr + off + i, (load8(in_ptr + off + i) ^ load8(ksp + i)) & 255);
+            i = i + 1;
+        }
+        off = off + chunk;
+    }
+    mem_zero_secure(ksp, 64);
+}
+
+// ============================================================================
+// 5. Hex & Base64 / Base64URL (RFC 4648)
+// ============================================================================
+
+fn hex_nibble_char(v: int) -> int {
+    let n: int = v & 15;
+    if (n < 10) { return 48 + n; }
+    return 87 + n;
+}
+
+fn hex_char_val(c: int) -> int {
+    if (c >= 48 && c <= 57)  { return c - 48; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    if (c >= 65 && c <= 70)  { return c - 55; }
+    return -1;
+}
+
+fn hex_encode(src: int, len: int, dst: int, dst_cap: int) -> int {
+    if (len < 0 || dst_cap < len * 2) { return -1; }
+    for (let i: int = 0; i < len; i = i + 1) {
+        let b: int = load8(src + i) & 255;
+        store8(dst + i * 2,     hex_nibble_char(b >>> 4));
+        store8(dst + i * 2 + 1, hex_nibble_char(b & 15));
+    }
+    return len * 2;
+}
+
+fn hex_decode(src: int, len: int, dst: int, dst_cap: int) -> int {
+    if (len < 0 || (len & 1) != 0) { return -1; }
+    let out_len: int = len >>> 1;
+    if (dst_cap < out_len) { return -1; }
+    for (let i: int = 0; i < out_len; i = i + 1) {
+        let hi: int = hex_char_val(load8(src + i * 2));
+        let lo: int = hex_char_val(load8(src + i * 2 + 1));
+        if (hi < 0 || lo < 0) { return -1; }
+        store8(dst + i, (hi << 4) | lo);
+    }
+    return out_len;
+}
+
+fn b64_enc_char(v: int, url_safe: int) -> int {
+    let n: int = v & 63;
+    if (n < 26) { return 65 + n; }
+    if (n < 52) { return 97 + (n - 26); }
+    if (n < 62) { return 48 + (n - 52); }
+    if (n == 62) {
+        if (url_safe != 0) { return 45; } // '-'
+        return 43; // '+'
+    }
+    if (url_safe != 0) { return 95; } // '_'
+    return 47; // '/'
+}
+
+fn b64_dec_char(c: int, url_safe: int) -> int {
+    if (c >= 65 && c <= 90)  { return c - 65; }
+    if (c >= 97 && c <= 122) { return c - 97 + 26; }
+    if (c >= 48 && c <= 57)  { return c - 48 + 52; }
+    if (url_safe != 0) {
+        if (c == 45) { return 62; }
+        if (c == 95) { return 63; }
+    } else {
+        if (c == 43) { return 62; }
+        if (c == 47) { return 63; }
+    }
+    return -1;
+}
+
+fn base64_encode(src: int, len: int, dst: int, dst_cap: int, url_safe: int) -> int {
+    if (len < 0) { return -1; }
+    let out_len: int = ((len + 2) / 3) * 4;
+    if (dst_cap < out_len) { return -1; }
+    let i: int = 0;
+    let o: int = 0;
+    while (i + 3 <= len) {
+        let b0: int = load8(src + i) & 255;
+        let b1: int = load8(src + i + 1) & 255;
+        let b2: int = load8(src + i + 2) & 255;
+        let v: int = (b0 << 16) | (b1 << 8) | b2;
+        store8(dst + o + 0, b64_enc_char(v >>> 18, url_safe));
+        store8(dst + o + 1, b64_enc_char(v >>> 12, url_safe));
+        store8(dst + o + 2, b64_enc_char(v >>> 6,  url_safe));
+        store8(dst + o + 3, b64_enc_char(v,        url_safe));
+        i = i + 3;
+        o = o + 4;
+    }
+    let rem: int = len - i;
+    if (rem == 1) {
+        let b0: int = load8(src + i) & 255;
+        store8(dst + o + 0, b64_enc_char(b0 >>> 2, url_safe));
+        store8(dst + o + 1, b64_enc_char((b0 & 3) << 4, url_safe));
+        store8(dst + o + 2, 61);
+        store8(dst + o + 3, 61);
+        o = o + 4;
+    } else {
+        if (rem == 2) {
+            let b0: int = load8(src + i) & 255;
+            let b1: int = load8(src + i + 1) & 255;
+            store8(dst + o + 0, b64_enc_char(b0 >>> 2, url_safe));
+            store8(dst + o + 1, b64_enc_char(((b0 & 3) << 4) | (b1 >>> 4), url_safe));
+            store8(dst + o + 2, b64_enc_char((b1 & 15) << 2, url_safe));
+            store8(dst + o + 3, 61);
+            o = o + 4;
+        }
+    }
+    return o;
+}
+
+fn base64_decode(src: int, len: int, dst: int, dst_cap: int, url_safe: int) -> int {
+    if (len == 0) { return 0; }
+    if (len < 0 || (len & 3) != 0) { return -1; }
+    let pad: int = 0;
+    if (load8(src + len - 1) == 61) { pad = pad + 1; }
+    if (load8(src + len - 2) == 61) { pad = pad + 1; }
+    let out_len: int = (len >>> 2) * 3 - pad;
+    if (dst_cap < out_len) { return -1; }
+    let i: int = 0;
+    let o: int = 0;
+    while (i < len) {
+        let c0: int = load8(src + i);
+        let c1: int = load8(src + i + 1);
+        let c2: int = load8(src + i + 2);
+        let c3: int = load8(src + i + 3);
+        let v0: int = b64_dec_char(c0, url_safe);
+        let v1: int = b64_dec_char(c1, url_safe);
+        if (v0 < 0 || v1 < 0) { return -1; }
+        let last: int = (i + 4 == len) ? 1 : 0;
+        if (c2 == 61) {
+            if (last == 0 || c3 != 61) { return -1; }
+            if ((v1 & 15) != 0) { return -1; } // non-canonical trailing bits
+            store8(dst + o, (v0 << 2) | (v1 >>> 4));
+            o = o + 1;
+        } else {
+            let v2: int = b64_dec_char(c2, url_safe);
+            if (v2 < 0) { return -1; }
+            if (c3 == 61) {
+                if (last == 0) { return -1; }
+                if ((v2 & 3) != 0) { return -1; } // non-canonical trailing bits
+                store8(dst + o,     (v0 << 2) | (v1 >>> 4));
+                store8(dst + o + 1, ((v1 & 15) << 4) | (v2 >>> 2));
+                o = o + 2;
+            } else {
+                let v3: int = b64_dec_char(c3, url_safe);
+                if (v3 < 0) { return -1; }
+                store8(dst + o,     (v0 << 2) | (v1 >>> 4));
+                store8(dst + o + 1, ((v1 & 15) << 4) | (v2 >>> 2));
+                store8(dst + o + 2, ((v2 & 3) << 6) | v3);
+                o = o + 3;
+            }
+        }
+        i = i + 4;
+    }
+    return o;
+}
+
+// ============================================================================
+// 6. OS-backed CSPRNG helpers
+// ============================================================================
+
+fn csprng_u64() -> int {
+    let b: u8[8];
+    let bp: int = b;
+    let r: int = random_bytes(bp, 8);
+    if (r < 8) { return 0; }
+    let v: int = load64(bp);
+    mem_zero_secure(bp, 8);
+    return v;
+}
+
+// Unbiased uniform integer in [0, bound) via rejection sampling (bound > 0).
+fn csprng_range(bound: int) -> int {
+    if (bound <= 1) { return 0; }
+    let max_pos: int = 0x7FFFFFFFFFFFFFFF;
+    let lim: int = max_pos - (max_pos % bound);
+    while (1) {
+        let v: int = csprng_u64() & max_pos;
+        if (v < lim) {
+            return v % bound;
+        }
+    }
+    return 0;
+}

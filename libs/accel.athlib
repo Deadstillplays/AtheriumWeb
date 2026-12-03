@@ -1,0 +1,158 @@
+// accel.athlib — Hardware Acceleration Discovery, SIMD & Multicore Kernels (v0.13.0)
+// Pure Atherium library (zero external C libraries, zero preset shortcuts).
+// Provides runtime ISA discovery (`cpu_arch`, `cpu_features`), 128-bit SIMD
+// vector batch kernels (`v4f_*`, `v128_*`), comptime-table CRC32, and a
+// shared-memory multicore parallel-for dispatcher.
+
+const CPU_ARCH_UNKNOWN = 0;
+const CPU_ARCH_X86_64  = 1;
+const CPU_ARCH_ARM64   = 2;
+
+const FEAT_SSE2          = 1;     // bit 0
+const FEAT_SSE42         = 2;     // bit 1
+const FEAT_POPCNT        = 4;     // bit 2
+const FEAT_AES           = 8;     // bit 3
+const FEAT_PCLMUL        = 16;    // bit 4
+const FEAT_AVX           = 32;    // bit 5
+const FEAT_AVX2          = 64;    // bit 6
+const FEAT_BMI2          = 128;   // bit 7
+const FEAT_FMA           = 256;   // bit 8
+const FEAT_ARM64_NEON    = 512;   // bit 9
+const FEAT_ARM64_CRC32   = 1024;  // bit 10
+const FEAT_ARM64_ATOMICS = 2048;  // bit 11
+
+fn accel_has_feature(bit_mask: int) -> int {
+    return ((cpu_features() & bit_mask) == bit_mask) ? 1 : 0;
+}
+
+fn accel_arch_name() -> str {
+    let a = cpu_arch();
+    if a == CPU_ARCH_X86_64 { return "x86_64"; }
+    if a == CPU_ARCH_ARM64  { return "arm64"; }
+    return "unknown";
+}
+
+// -------------------- 128-bit SIMD f32x4 Batch Kernels ------------------
+
+// dst[g] = a * x[g] + y[g] over `n_groups` 16-byte f32x4 vectors
+fn accel_v4f_axpy(dst: int, x: int, y: int, a: float, n_groups: int) {
+    let va: f32[4];
+    let tmp: f32[4];
+    v4f_splat(va, a);
+    for g in 0..n_groups {
+        let off = g * 16;
+        v4f_mul(tmp, x + off, va);
+        v4f_add(dst + off, tmp, y + off);
+    }
+}
+
+// dst[g] = a * x[g] over `n_groups` 16-byte f32x4 vectors
+fn accel_v4f_scale(dst: int, x: int, a: float, n_groups: int) {
+    let va: f32[4];
+    v4f_splat(va, a);
+    for g in 0..n_groups {
+        let off = g * 16;
+        v4f_mul(dst + off, x + off, va);
+    }
+}
+
+// dst[g] = clamp(x[g], lo, hi) over `n_groups` 16-byte f32x4 vectors
+fn accel_v4f_clamp(dst: int, x: int, lo: float, hi: float, n_groups: int) {
+    let vlo: f32[4];
+    let vhi: f32[4];
+    v4f_splat(vlo, lo);
+    v4f_splat(vhi, hi);
+    for g in 0..n_groups {
+        let off = g * 16;
+        let dp = dst + off;
+        v4f_max(dp, x + off, vlo);
+        v4f_min(dp, dp, vhi);
+    }
+}
+
+// 4-wide SIMD dot product sum(x[i] * y[i]) across `n_groups * 4` f32 elements
+fn accel_v4f_dot(x: int, y: int, n_groups: int) -> float {
+    let acc: f32[4];
+    let prod: f32[4];
+    v4f_splat(acc, 0.0);
+    for g in 0..n_groups {
+        let off = g * 16;
+        v4f_mul(prod, x + off, y + off);
+        v4f_add(acc, acc, prod);
+    }
+    return v4f_hsum(acc);
+}
+
+// 128-bit parallel XOR stream: dst[i] = a[i] ^ b[i] for `n_blocks16` 16-byte blocks
+fn accel_v128_xor_stream(dst: int, a: int, b: int, n_blocks16: int) {
+    for g in 0..n_blocks16 {
+        let off = g * 16;
+        v128_xor(dst + off, a + off, b + off);
+    }
+}
+
+// -------------------- Comptime-Table IEEE 802.3 CRC32 -------------------
+
+fn accel_crc32_gen_entry(i: int) -> int {
+    let c = i & 255;
+    for b in 0..8 {
+        if (c & 1) != 0 {
+            c = (c >>> 1) ^ 0xEDB88320;
+        } else {
+            c = c >>> 1;
+        }
+    }
+    return c & 0xFFFFFFFF;
+}
+
+const ACCEL_CRC32_TAB: int[256] = comptime_table(256, accel_crc32_gen_entry);
+
+fn accel_crc32_update(crc: int, buf: int, len: int) -> int {
+    let c = (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+    for i in 0..len {
+        let b = load8(buf + i);
+        c = (c >>> 8) ^ ACCEL_CRC32_TAB[(c ^ b) & 255];
+    }
+    return (c ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+}
+
+// -------------------- Multicore Parallel Range Dispatcher ---------------
+// Partitions [0, total_items) across `n_threads` OS threads (up to 16),
+// invoking `worker_fn(tid, start, end, ctx_ptr)` in each worker.
+// Returns number of worker threads launched (or 1 if run inline on single core).
+fn accel_parallel_for(n_threads: int, total_items: int, worker_fn: int, ctx_ptr: int) -> int {
+    if total_items <= 0 { return 0; }
+    let nt = n_threads;
+    if nt <= 0 { nt = cpu_count(); }
+    if nt > 16 { nt = 16; }
+    if nt > total_items { nt = total_items; }
+    if nt <= 1 {
+        call_fn(worker_fn, 0, 0, total_items, ctx_ptr);
+        return 1;
+    }
+    let wids: int[16];
+    let launched = 0;
+    let chunk = (total_items + nt - 1) / nt;
+    for t in 0..nt {
+        let lo = t * chunk;
+        let hi = lo + chunk;
+        if hi > total_items { hi = total_items; }
+        if lo >= hi { break; }
+        let wid = thread_fork();
+        if wid == 0 {
+            call_fn(worker_fn, t, lo, hi, ctx_ptr);
+            thread_exit(0);
+        } else if wid > 0 {
+            wids[launched] = wid;
+            launched += 1;
+        } else {
+            // Fork unavailable (e.g. restricted sandbox): run slice inline
+            call_fn(worker_fn, t, lo, hi, ctx_ptr);
+        }
+    }
+    let code_box: int[1];
+    for k in 0..launched {
+        thread_wait(wids[k], code_box);
+    }
+    return launched > 0 ? launched : 1;
+}

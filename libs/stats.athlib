@@ -1,0 +1,156 @@
+// stats.athlib — Pure-Atherium Descriptive & Inferential Statistics (f64)
+// Sum, mean, min, max, variance, stddev, median, percentile, covariance, Pearson r,
+// and ordinary least-squares simple linear regression.
+// Zero libc, 100% bounds-checked, 4-engine bit-exact.
+
+use alloc;
+use math;
+
+fn stats_sum(xs: int, n: int) -> float {
+    let s: float = 0.0;
+    for (let i: int = 0; i < n; i += 1) { s = s + load_f64(xs + i * 8); }
+    return s;
+}
+
+fn stats_mean(xs: int, n: int) -> float {
+    if (n <= 0) { return 0.0; }
+    return stats_sum(xs, n) / to_float(n);
+}
+
+fn stats_min(xs: int, n: int) -> float {
+    if (n <= 0) { return 0.0; }
+    let m: float = load_f64(xs);
+    for (let i: int = 1; i < n; i += 1) {
+        let v: float = load_f64(xs + i * 8);
+        if (v < m) { m = v; }
+    }
+    return m;
+}
+
+fn stats_max(xs: int, n: int) -> float {
+    if (n <= 0) { return 0.0; }
+    let m: float = load_f64(xs);
+    for (let i: int = 1; i < n; i += 1) {
+        let v: float = load_f64(xs + i * 8);
+        if (v > m) { m = v; }
+    }
+    return m;
+}
+
+// Variance: sample=1 divides by (n-1), sample=0 divides by n (population).
+fn stats_variance(xs: int, n: int, sample: int) -> float {
+    if (n <= 0) { return 0.0; }
+    if (sample != 0 && n <= 1) { return 0.0; }
+    let mu: float = stats_mean(xs, n);
+    let ss: float = 0.0;
+    for (let i: int = 0; i < n; i += 1) {
+        let d: float = load_f64(xs + i * 8) - mu;
+        ss = ss + d * d;
+    }
+    let denom: int = (sample != 0) ? (n - 1) : n;
+    return ss / to_float(denom);
+}
+
+fn stats_stddev(xs: int, n: int, sample: int) -> float {
+    return sqrt(stats_variance(xs, n, sample));
+}
+
+// Helper: sort f64 copy via insertion/shell sort (fast, deterministic, zero recursion)
+fn _stats_sort_f64(arr: int, n: int) {
+    let gap: int = n / 2;
+    while (gap > 0) {
+        for (let i: int = gap; i < n; i += 1) {
+            let tmp: float = load_f64(arr + i * 8);
+            let j: int = i;
+            while (j >= gap && load_f64(arr + (j - gap) * 8) > tmp) {
+                store_f64(arr + j * 8, load_f64(arr + (j - gap) * 8));
+                j -= gap;
+            }
+            store_f64(arr + j * 8, tmp);
+        }
+        gap = gap / 2;
+    }
+}
+
+// Linear-interpolated percentile p in [0.0, 100.0] (non-destructive).
+fn stats_percentile(h: int, xs: int, n: int, p: float) -> float {
+    if (n <= 0) { return 0.0; }
+    if (n == 1) { return load_f64(xs); }
+    let cp: int = heap_alloc(h, n * 8);
+    for (let i: int = 0; i < n; i += 1) { store_f64(cp + i * 8, load_f64(xs + i * 8)); }
+    _stats_sort_f64(cp, n);
+    let pc: float = clampf(p, 0.0, 100.0);
+    let pos: float = (pc / 100.0) * to_float(n - 1);
+    let lo: int = to_int(floor(pos));
+    let hi: int = lo + 1;
+    if (hi >= n) { hi = n - 1; }
+    let frac: float = pos - to_float(lo);
+    let v: float = load_f64(cp + lo * 8) * (1.0 - frac) + load_f64(cp + hi * 8) * frac;
+    heap_free(h, cp);
+    return v;
+}
+
+fn stats_median(h: int, xs: int, n: int) -> float {
+    return stats_percentile(h, xs, n, 50.0);
+}
+
+fn stats_covariance(xs: int, ys: int, n: int, sample: int) -> float {
+    if (n <= 0) { return 0.0; }
+    if (sample != 0 && n <= 1) { return 0.0; }
+    let mx: float = stats_mean(xs, n);
+    let my: float = stats_mean(ys, n);
+    let acc: float = 0.0;
+    for (let i: int = 0; i < n; i += 1) {
+        acc = acc + (load_f64(xs + i * 8) - mx) * (load_f64(ys + i * 8) - my);
+    }
+    let denom: int = (sample != 0) ? (n - 1) : n;
+    return acc / to_float(denom);
+}
+
+fn stats_pearson_r(xs: int, ys: int, n: int) -> float {
+    if (n <= 1) { return 0.0; }
+    let mx: float = stats_mean(xs, n);
+    let my: float = stats_mean(ys, n);
+    let sxy: float = 0.0;
+    let sxx: float = 0.0;
+    let syy: float = 0.0;
+    for (let i: int = 0; i < n; i += 1) {
+        let dx: float = load_f64(xs + i * 8) - mx;
+        let dy: float = load_f64(ys + i * 8) - my;
+        sxy = sxy + dx * dy;
+        sxx = sxx + dx * dx;
+        syy = syy + dy * dy;
+    }
+    let denom: float = sqrt(sxx * syy);
+    if (denom <= 0.0) { return 0.0; }
+    return sxy / denom;
+}
+
+// Simple linear regression y = slope * x + intercept.
+// Writes f64 slope to *out_slope and f64 intercept to *out_intercept. Returns R^2.
+fn stats_linreg(xs: int, ys: int, n: int, out_slope: int, out_intercept: int) -> float {
+    if (n <= 1) {
+        store_f64(out_slope, 0.0);
+        store_f64(out_intercept, 0.0);
+        return 0.0;
+    }
+    let mx: float = stats_mean(xs, n);
+    let my: float = stats_mean(ys, n);
+    let sxy: float = 0.0;
+    let sxx: float = 0.0;
+    let syy: float = 0.0;
+    for (let i: int = 0; i < n; i += 1) {
+        let dx: float = load_f64(xs + i * 8) - mx;
+        let dy: float = load_f64(ys + i * 8) - my;
+        sxy = sxy + dx * dy;
+        sxx = sxx + dx * dx;
+        syy = syy + dy * dy;
+    }
+    let slope: float = (sxx > 0.0) ? (sxy / sxx) : 0.0;
+    let intercept: float = my - slope * mx;
+    store_f64(out_slope, slope);
+    store_f64(out_intercept, intercept);
+    if (sxx <= 0.0 || syy <= 0.0) { return 0.0; }
+    let r: float = sxy / sqrt(sxx * syy);
+    return r * r;
+}

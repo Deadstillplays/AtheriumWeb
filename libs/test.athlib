@@ -1,0 +1,112 @@
+// test.athlib — Pure-Atherium Unit Testing & Micro-Benchmarking Framework
+// Assertions (assert, eq, neq, near, str_eq), pass/fail tallies, concise summaries, and timing.
+// Zero libc, 100% bounds-checked, 4-engine bit-exact.
+
+use alloc;
+use str;
+
+// TestSuite layout (32 bytes):
+//   +0  passed  (int)
+//   +8  failed  (int)
+//   +16 verbose (int) 0=failures only, 1=print every check
+//   +24 name_sb (int) StrBuf suite name
+
+fn t_suite_new(h: int, name: str, verbose: int) -> int {
+    let ts: int = heap_alloc(h, 32);
+    if (ts == 0) { return 0; }
+    let nsb: int = sb_new(h, str_len(name) + 8);
+    if (str_len(name) > 0) { sb_append_raw(h, nsb, name, str_len(name)); }
+    store64(ts + 0,  0);
+    store64(ts + 8,  0);
+    store64(ts + 16, verbose != 0 ? 1 : 0);
+    store64(ts + 24, nsb);
+    return ts;
+}
+
+fn t_suite_free(h: int, ts: int) {
+    if (ts == 0) { return; }
+    sb_free(h, load64(ts + 24));
+    heap_free(h, ts);
+}
+
+fn t_passed(ts: int) -> int { return load64(ts + 0); }
+fn t_failed(ts: int) -> int { return load64(ts + 8); }
+
+fn _t_record(ts: int, ok: int, label: str) -> int {
+    if (ok != 0) {
+        store64(ts + 0, load64(ts + 0) + 1);
+        if (load64(ts + 16) != 0) {
+            print("  [PASS] ");
+            print(label);
+            newline();
+        }
+        return 1;
+    }
+    store64(ts + 8, load64(ts + 8) + 1);
+    print("  [FAIL] ");
+    print(label);
+    newline();
+    return 0;
+}
+
+fn t_assert(ts: int, cond: int, label: str) -> int {
+    return _t_record(ts, cond != 0 ? 1 : 0, label);
+}
+
+fn t_eq(ts: int, got: int, want: int, label: str) -> int {
+    let ok: int = (got == want) ? 1 : 0;
+    if (!ok) {
+        store64(ts + 8, load64(ts + 8) + 1);
+        print("  [FAIL] ");
+        print(label);
+        print(" got=");
+        print_int(got);
+        print(" want=");
+        print_int(want);
+        newline();
+        return 0;
+    }
+    return _t_record(ts, 1, label);
+}
+
+fn t_neq(ts: int, a: int, b: int, label: str) -> int {
+    return _t_record(ts, a != b ? 1 : 0, label);
+}
+
+fn t_near(ts: int, got: float, want: float, eps: float, label: str) -> int {
+    let d: float = got - want;
+    if (d < 0.0) { d = 0.0 - d; }
+    return _t_record(ts, d <= eps ? 1 : 0, label);
+}
+
+fn t_str_eq(ts: int, a: int, b: str, label: str) -> int {
+    if (a == 0) { return _t_record(ts, 0, label); }
+    let al: int = str_len(a);
+    let bl: int = str_len(b);
+    if (al != bl) { return _t_record(ts, 0, label); }
+    let bp: int = str_addr(b);
+    for (let i: int = 0; i < al; i += 1) {
+        if (load8(a + i) != load8(bp + i)) { return _t_record(ts, 0, label); }
+    }
+    return _t_record(ts, 1, label);
+}
+
+// Print suite summary line. Returns 0 if all passed, else number of failures.
+fn t_summary(ts: int) -> int {
+    let nsb: int = load64(ts + 24);
+    let p: int = load64(ts + 0);
+    let f: int = load64(ts + 8);
+    print("[SUITE] ");
+    if (sb_len(nsb) > 0) { print(sb_str(nsb)); }
+    print(": ");
+    print_int(p);
+    print(" passed, ");
+    print_int(f);
+    print(" failed");
+    newline();
+    return f;
+}
+
+// Monotonic nanosecond timer helpers for micro-benchmarks
+fn t_bench_start() -> int { return time_ns(); }
+fn t_bench_elapsed_ns(t0: int) -> int { return time_ns() - t0; }

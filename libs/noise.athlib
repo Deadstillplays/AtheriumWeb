@@ -1,0 +1,110 @@
+// noise.athlib — Pure-Atherium Procedural 2D Value, Perlin, fBm & Worley Cellular Noise
+// Deterministic, seedable noise primitives for terrain, textures, shaders, and procedural worlds.
+// Zero libc, 100% bounds-checked, 4-engine bit-exact.
+
+use math;
+
+// Fast 2D integer hash -> u64
+fn noise_hash2d(ix: int, iy: int, seed: int) -> int {
+    let h: int = (ix * 374761393) ^ (iy * 668265263) ^ (seed * 1442695041);
+    h = (h ^ (h >>> 13)) * 1274126177;
+    return h ^ (h >>> 16);
+}
+
+fn _noise_fade(t: float) -> float {
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+
+// 2D Value noise in [0.0, 1.0]
+fn noise_value2d(x: float, y: float, seed: int) -> float {
+    let fx0: float = floor(x);
+    let fy0: float = floor(y);
+    let ix: int = to_int(fx0);
+    let iy: int = to_int(fy0);
+    let tx: float = _noise_fade(x - fx0);
+    let ty: float = _noise_fade(y - fy0);
+
+    let v00: float = to_float(noise_hash2d(ix,     iy,     seed) & 0xFFFFFF) / 16777215.0;
+    let v10: float = to_float(noise_hash2d(ix + 1, iy,     seed) & 0xFFFFFF) / 16777215.0;
+    let v01: float = to_float(noise_hash2d(ix,     iy + 1, seed) & 0xFFFFFF) / 16777215.0;
+    let v11: float = to_float(noise_hash2d(ix + 1, iy + 1, seed) & 0xFFFFFF) / 16777215.0;
+
+    let a: float = v00 + (v10 - v00) * tx;
+    let b: float = v01 + (v11 - v01) * tx;
+    return a + (b - a) * ty;
+}
+
+// 8-direction unit gradient dot product for 2D Perlin noise
+fn _noise_grad2d(h: int, dx: float, dy: float) -> float {
+    let g: int = h & 7;
+    if (g == 0) { return  dx + dy; }
+    if (g == 1) { return -dx + dy; }
+    if (g == 2) { return  dx - dy; }
+    if (g == 3) { return -dx - dy; }
+    if (g == 4) { return  dx; }
+    if (g == 5) { return -dx; }
+    if (g == 6) { return  dy; }
+    return -dy;
+}
+
+// 2D Perlin gradient noise roughly in [-1.0, 1.0]
+fn noise_perlin2d(x: float, y: float, seed: int) -> float {
+    let fx0: float = floor(x);
+    let fy0: float = floor(y);
+    let ix: int = to_int(fx0);
+    let iy: int = to_int(fy0);
+    let dx: float = x - fx0;
+    let dy: float = y - fy0;
+    let u: float = _noise_fade(dx);
+    let v: float = _noise_fade(dy);
+
+    let n00: float = _noise_grad2d(noise_hash2d(ix,     iy,     seed), dx,       dy);
+    let n10: float = _noise_grad2d(noise_hash2d(ix + 1, iy,     seed), dx - 1.0, dy);
+    let n01: float = _noise_grad2d(noise_hash2d(ix,     iy + 1, seed), dx,       dy - 1.0);
+    let n11: float = _noise_grad2d(noise_hash2d(ix + 1, iy + 1, seed), dx - 1.0, dy - 1.0);
+
+    let a: float = n00 + (n10 - n00) * u;
+    let b: float = n01 + (n11 - n01) * u;
+    return a + (b - a) * v;
+}
+
+// 2D Fractal Brownian Motion (multi-octave Perlin noise normalized to [-1, 1])
+fn noise_fbm2d(x: float, y: float, octaves: int, lacunarity: float, gain: float, seed: int) -> float {
+    let oct: int = octaves < 1 ? 1 : (octaves > 12 ? 12 : octaves);
+    let amp: float = 1.0;
+    let freq: float = 1.0;
+    let sum: float = 0.0;
+    let norm: float = 0.0;
+    for (let i: int = 0; i < oct; i += 1) {
+        sum = sum + amp * noise_perlin2d(x * freq, y * freq, seed + i * 1013);
+        norm = norm + amp;
+        amp = amp * gain;
+        freq = freq * lacunarity;
+    }
+    if (norm <= 0.0) { return 0.0; }
+    return sum / norm;
+}
+
+// 2D Worley (cellular) noise: Euclidean distance to nearest jittered feature point (F1)
+fn noise_worley2d(x: float, y: float, seed: int) -> float {
+    let fx0: float = floor(x);
+    let fy0: float = floor(y);
+    let ix: int = to_int(fx0);
+    let iy: int = to_int(fy0);
+    let min_d2: float = 999.0;
+    for (let oy: int = -1; oy <= 1; oy += 1) {
+        for (let ox: int = -1; ox <= 1; ox += 1) {
+            let cx: int = ix + ox;
+            let cy: int = iy + oy;
+            let h1: int = noise_hash2d(cx, cy, seed);
+            let h2: int = noise_hash2d(cx, cy, seed ^ 0x517CC1B7);
+            let px: float = to_float(cx) + to_float(h1 & 0xFFFF) / 65535.0;
+            let py: float = to_float(cy) + to_float(h2 & 0xFFFF) / 65535.0;
+            let dx: float = x - px;
+            let dy: float = y - py;
+            let d2: float = dx * dx + dy * dy;
+            if (d2 < min_d2) { min_d2 = d2; }
+        }
+    }
+    return sqrt(min_d2);
+}

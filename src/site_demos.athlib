@@ -1,0 +1,218 @@
+// site_demos.athlib — Pure-Atherium Live WebAtherium (.wath) Shaders & Compute Demos
+// Executes 100% inside compiled WebAssembly 1.0 (.wath) linear memory!
+
+fn _clamp255(v: int) -> int {
+    if (v < 0) { return 0; }
+    if (v > 255) { return 255; }
+    return v;
+}
+
+fn _pack_rgba(r: int, g: int, b: int) -> int {
+    return (_clamp255(r) & 255) | ((_clamp255(g) & 255) << 8) | ((_clamp255(b) & 255) << 16) | (255 << 24);
+}
+
+fn _hash2d(ix: int, iy: int) -> int {
+    let h: int = (ix * 374761393) + (iy * 668265263);
+    h = (h ^ (h >>> 13)) * 1274126177;
+    return (h ^ (h >>> 16)) & 255;
+}
+
+// Live 320x180 RGBA framebuffer rendered directly in pure Atherium and blitted via fb_blit (SYSCALL 0x7D)
+fn render_wath_frame(demo_id: int, tick: int) {
+    let w: int = 320;
+    let h: int = 180;
+    let fb: int = heap_base() + 131072; // 230,400 bytes inside 4 MiB linear RAM
+
+    if (demo_id == 0) {
+        // Demo 0: Atherium Plasma Interference Wave (using native sin/cos)
+        let t: float = tick * 0.06;
+        for (let y: int = 0; y < h; y += 1) {
+            let fy: float = y * 0.045;
+            let row: int = fb + y * w * 4;
+            for (let x: int = 0; x < w; x += 1) {
+                let fx: float = x * 0.032;
+                let v1: float = sin(fx + t);
+                let v2: float = cos(fy - t * 0.8);
+                let v3: float = sin((fx + fy) * 0.7 + t * 0.5);
+                let v: float = (v1 + v2 + v3) * 0.333333; // [-1, 1]
+                let n: float = (v + 1.0) * 0.5;
+                let r: int = 14 + (n * n * 85.0);
+                let g: int = 24 + (n * 135.0);
+                let b: int = 44 + (n * 210.0);
+                store32(row + x * 4, _pack_rgba(r, g, b));
+            }
+        }
+    } else if (demo_id == 1) {
+        // Demo 1: Animated Mandelbrot Fractal Zoom in pure Atherium IEEE-754 float64
+        let phase: float = (tick % 180) * 0.0349;
+        let zoom: float = 1.35 + (1.0 - cos(phase)) * 2.4;
+        let inv_z: float = 1.0 / zoom;
+        let cx0: float = -0.74364388703;
+        let cy0: float = 0.13182590421;
+        for (let y: int = 0; y < h; y += 1) {
+            let ci: float = cy0 + ((y - 90.0) / 90.0) * 1.15 * inv_z;
+            let row: int = fb + y * w * 4;
+            for (let x: int = 0; x < w; x += 1) {
+                let cr: float = cx0 + ((x - 160.0) / 90.0) * 1.15 * inv_z;
+                let zr: float = 0.0;
+                let zi: float = 0.0;
+                let it: int = 0;
+                while (it < 36) {
+                    let zr2: float = zr * zr;
+                    let zi2: float = zi * zi;
+                    if (zr2 + zi2 > 4.0) { break; }
+                    zi = 2.0 * zr * zi + ci;
+                    zr = zr2 - zi2 + cr;
+                    it += 1;
+                }
+                if (it == 36) {
+                    store32(row + x * 4, _pack_rgba(11, 11, 16));
+                } else {
+                    let r: int = 16 + ((it * 7) & 127);
+                    let g: int = 38 + ((it * 11) & 191);
+                    let b: int = 92 + ((it * 17) & 159);
+                    store32(row + x * 4, _pack_rgba(r, g, b));
+                }
+            }
+        }
+    } else {
+        // Demo 2: Procedural 2D Value Noise Terrain Heightfield (pure integer fixed-point)
+        let scroll_x: int = tick * 2;
+        let scroll_y: int = tick;
+        for (let y: int = 0; y < h; y += 1) {
+            let wy: int = y + scroll_y;
+            let gy: int = wy >> 4;
+            let fy: int = wy & 15;
+            let row: int = fb + y * w * 4;
+            for (let x: int = 0; x < w; x += 1) {
+                let wx: int = x + scroll_x;
+                let gx: int = wx >> 4;
+                let fx: int = wx & 15;
+                let a: int = _hash2d(gx, gy);
+                let b: int = _hash2d(gx + 1, gy);
+                let c: int = _hash2d(gx, gy + 1);
+                let d: int = _hash2d(gx + 1, gy + 1);
+                let top: int = a + (((b - a) * fx) >> 4);
+                let bot: int = c + (((d - c) * fx) >> 4);
+                let n1: int = top + (((bot - top) * fy) >> 4);
+                // Second octave
+                let n2: int = _hash2d(wx >> 2, wy >> 2) >> 2;
+                let elev: int = (n1 * 3 + n2) >> 2;
+                let r: int = 12;
+                let g: int = 20;
+                let bl: int = 38;
+                if (elev < 95) {
+                    // Deep ocean -> azure
+                    r = 12 + (elev >> 3);
+                    g = 34 + (elev >> 1);
+                    bl = 88 + elev;
+                } else if (elev < 155) {
+                    // Matte emerald highlands
+                    let k: int = elev - 95;
+                    r = 22 + (k >> 1);
+                    g = 90 + k;
+                    bl = 68 + (k >> 2);
+                } else {
+                    // Obsidian-silver peaks
+                    let k: int = elev - 155;
+                    r = 120 + k;
+                    g = 128 + k;
+                    bl = 148 + k;
+                }
+                store32(row + x * 4, _pack_rgba(r, g, bl));
+            }
+        }
+    }
+    fb_blit(0, fb, w, h);
+}
+
+// Pure-Atherium Sieve of Eratosthenes benchmark executed live inside site.wath
+fn run_wath_sieve(limit: int) {
+    let lim: int = limit;
+    if (lim < 10) { lim = 10; }
+    if (lim > 500000) { lim = 500000; }
+    let flags: int = heap_base() + 524288;
+    for (let k: int = 0; k <= lim; k += 1) { store8(flags + k, 1); }
+    store8(flags, 0);
+    store8(flags + 1, 0);
+    let i: int = 2;
+    while (i * i <= lim) {
+        if (load8(flags + i) != 0) {
+            let j: int = i * i;
+            while (j <= lim) {
+                store8(flags + j, 0);
+                j += i;
+            }
+        }
+        i += 1;
+    }
+    let cnt: int = 0;
+    let last_p: int = 0;
+    for (let k: int = 2; k <= lim; k += 1) {
+        if (load8(flags + k) != 0) {
+            cnt += 1;
+            last_p = k;
+        }
+    }
+    print("Primes <= ");
+    print_int(lim);
+    print(": ");
+    print_int(cnt);
+    print(" (largest=");
+    print_int(last_p);
+    print(")\n");
+}
+
+fn _print_hex_nibble(v: int) {
+    let d: int = v & 15;
+    if (d < 10) { print_char(48 + d); }
+    else { print_char(55 + d); }
+}
+
+fn _print_hex32(v: int) {
+    print("0x");
+    for (let s: int = 28; s >= 0; s -= 4) {
+        _print_hex_nibble((v >>> s) & 15);
+    }
+}
+
+fn _print_hex64(v: int) {
+    print("0x");
+    for (let s: int = 60; s >= 0; s -= 4) {
+        _print_hex_nibble((v >>> s) & 15);
+    }
+}
+
+// Live pure-Atherium IEEE 802.3 CRC32 + FNV-1a 64-bit + DJB2 hash on arbitrary input
+fn run_wath_hash(ptr: int, len: int) {
+    // IEEE 802.3 CRC32
+    let crc: int = 0xFFFFFFFF;
+    for (let i: int = 0; i < len; i += 1) {
+        crc = crc ^ (load8(ptr + i) & 255);
+        for (let b: int = 0; b < 8; b += 1) {
+            if ((crc & 1) != 0) {
+                crc = ((crc >>> 1) & 0x7FFFFFFF) ^ 0xEDB88320;
+            } else {
+                crc = (crc >>> 1) & 0x7FFFFFFF;
+            }
+        }
+    }
+    crc = (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+
+    // FNV-1a 64-bit
+    let fnv: int = -3750763034362895579; // 0xCBF29CE484222325
+    for (let i: int = 0; i < len; i += 1) {
+        fnv = (fnv ^ (load8(ptr + i) & 255)) * 1099511628211;
+    }
+
+    // DJB2 32-bit
+    let djb: int = 5381;
+    for (let i: int = 0; i < len; i += 1) {
+        djb = (((djb << 5) + djb) + (load8(ptr + i) & 255)) & 0xFFFFFFFF;
+    }
+
+    print("bytes:  "); print_int(len); print("\n");
+    print("CRC32:  "); _print_hex32(crc); print("\n");
+    print("FNV1a:  "); _print_hex64(fnv); print("\n");
+    print("DJB2:   "); _print_hex32(djb); print("\n");
+}
