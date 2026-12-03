@@ -188,7 +188,12 @@ export async function loadWath(url) {
           if (id === 0x98) {
             const ioPtr = Number(r3) >>> 0;
             if (entry.uIo && ioPtr + 1024 <= mem.buffer.byteLength) {
-              gl.uniform4fv(entry.uIo, new Float32Array(mem.buffer, ioPtr, 256));
+              if (!curStage.ioView || curStage.ioBuf !== mem.buffer || curStage.ioPtr !== ioPtr) {
+                curStage.ioBuf = mem.buffer;
+                curStage.ioPtr = ioPtr;
+                curStage.ioView = new Float32Array(mem.buffer, ioPtr, 256);
+              }
+              gl.uniform4fv(entry.uIo, curStage.ioView);
             }
             if (entry.uArg0) gl.uniform1i(entry.uArg0, 0);
             curStage.lastBackend = 'athre-gpu';
@@ -270,6 +275,11 @@ export async function loadWath(url) {
       curStage = stage;
       const rc = Number(instance.exports.main());
       return { rc, out: outChunks.join('') };
+    },
+    invokeFrame(args, stage) {
+      curArgs = args;
+      curStage = stage;
+      instance.exports.main();
     }
   };
 }
@@ -343,10 +353,11 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       depth: false,
       stencil: false,
       preserveDrawingBuffer: false,
+      desynchronized: true,
       powerPreference: 'high-performance',
     }) : null;
     if (gl) gl.viewport(0, 0, cvGl.width, cvGl.height);
-    const stage = { ctx2d, cv2d, gl, cvGl, glPrograms: new Map(), curProg: null, lastBackend: 'athre-gpu', lastW: 0, lastH: 0 };
+    const stage = { ctx2d, cv2d, gl, cvGl, glPrograms: new Map(), curProg: null, ioBuf: null, ioPtr: -1, ioView: null, lastBackend: 'athre-gpu', lastW: 0, lastH: 0 };
 
     const fpsEl = document.getElementById('wath-fps');
     lastFpsT = performance.now();
@@ -361,14 +372,14 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       frameArgs[2] = String(frameTick++);
       frameArgs[3] = state.res;
       frameArgs[4] = state.backend;
-      app.invoke(frameArgs, stage);
+      app.invokeFrame(frameArgs, stage);
       sumMs += performance.now() - t0;
       fpsFrames++;
       const now = performance.now();
-      if (now - lastFpsT >= 400) {
+      if (now - lastFpsT >= 750) {
         const dt = now - lastFpsT;
         const fps = Math.round((fpsFrames * 1000) / dt);
-        const avgMs = sumMs / fpsFrames;
+        const frameMs = dt / fpsFrames;
         const mpix = ((stage.lastW * stage.lastH * fpsFrames) / (dt * 1000)).toFixed(0);
         const dimTag = (stage.lastW === 3840) ? '3840x2160 (4K UHD)'
                      : (stage.lastW === 1920) ? '1920x1080 (1080p)'
@@ -379,7 +390,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
           : stage.lastBackend === 'gpu'
           ? 'GPU WebGL2 (.athbin -> VS+FS GLSL ES 3.00)'
           : 'CPU Wasm SIMD128 (fb_blit)';
-        if (fpsEl) fpsEl.textContent = `${fps} FPS · ${mpix} MPix/s · ${avgMs.toFixed(1)} ms/call · ${dimTag} · ${modeTag}`;
+        if (fpsEl) fpsEl.textContent = `${fps} FPS · ${frameMs.toFixed(1)} ms/frame · ${mpix} MPix/s · ${dimTag} · ${modeTag}`;
         fpsFrames = 0;
         sumMs = 0;
         lastFpsT = now;

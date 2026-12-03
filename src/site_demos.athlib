@@ -446,14 +446,12 @@ fn _build_athre_2d_scene(sc: int, tick: int) {
     athre_2d_light(sc, 0, l1x, l1y, 1.05, 0.24, 0.66, 1.0, 1.25);
     athre_2d_light(sc, 1, l2x, l2y, 0.95, 1.0, 0.44, 0.22, 1.15);
 
-    // Crisp anti-aliased 2D shadow-casting shapes & glowing orbs
+    // Crisp anti-aliased 2D shadow-casting shapes (light emitters now render luminous HDR cores directly!)
     athre_2d_rect(sc, 0.50, 0.50, 0.14, 0.09, 0.024, 0.16, 0.20, 0.30, 1.0, 1.0, 0.28);
     athre_2d_rect(sc, 0.28, 0.34, 0.09, 0.06, 0.018, 0.22, 0.52, 0.96, 1.0, 1.0, 0.35);
     athre_2d_rect(sc, 0.74, 0.66, 0.10, 0.05, 0.016, 0.20, 0.84, 0.58, 1.0, 1.0, 0.35);
     athre_2d_circle(sc, 0.72, 0.30, 0.065, 0.96, 0.34, 0.28, 1.0, 1.0, 0.45);
     athre_2d_circle(sc, 0.27, 0.70, 0.058, 0.68, 0.38, 0.98, 1.0, 1.0, 0.42);
-    athre_2d_circle(sc, l1x, l1y, 0.018, 0.65, 0.88, 1.0, 1.0, 0.0, 0.85);
-    athre_2d_circle(sc, l2x, l2y, 0.018, 1.0, 0.76, 0.55, 1.0, 0.0, 0.85);
 }
 
 // Dispatches ATHRE 3D/2D & pure-Atherium 2D shaders via Smart I/O GPU (0x98/0x97) with CPU fallback

@@ -93,9 +93,9 @@ fn emit_styles() {
     print(".lib-desc{font-size:12.5px;color:var(--muted);margin-top:4px;overflow-wrap:anywhere;}\n");
     print(".lib-actions{display:flex;align-items:center;gap:8px;flex-shrink:0;}\n");
     print(".canvas-stage{background:var(--bg-code);border:1px solid var(--border-card);border-radius:8px;padding:clamp(10px,1.8vw,16px);text-align:center;}\n");
-    print("#wath-gl-canvas,#wath-canvas{width:100%;max-width:960px;height:auto;aspect-ratio:16/9;border-radius:6px;border:1px solid var(--border-sub);background:#000;display:block;margin:0 auto;}\n");
-    print("#wath-gl-canvas{image-rendering:auto;}\n");
-    print("#wath-canvas{image-rendering:pixelated;}\n");
+    print("#wath-gl-canvas,#wath-canvas{width:100%;max-width:960px;height:auto;aspect-ratio:16/9;border:1px solid var(--border-sub);background:#000;display:block;margin:0 auto;}\n");
+    print("#wath-gl-canvas{image-rendering:auto;border-radius:0;}\n");
+    print("#wath-canvas{image-rendering:pixelated;border-radius:6px;}\n");
     print(".fps-bar{margin-top:10px;font-size:clamp(11px,1vw,12.5px);color:var(--green);overflow-wrap:anywhere;}\n");
     print(".meta-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:14px 0;}\n");
     print(".meta-cell{background:var(--bg-code);border:1px solid var(--border-dim);border-radius:6px;padding:10px 12px;}\n");
