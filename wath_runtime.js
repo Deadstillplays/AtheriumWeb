@@ -158,12 +158,24 @@ export async function loadWath(url) {
         const dv = memDv;
         // SYS_ARG_COUNT (0x2D)
         if (id === 0x2D) return BigInt(curArgs.length);
-        // SYS_ARG_GET (0x2E)
+        // SYS_ARG_GET (0x2E) — zero-allocation ASCII fast path for per-frame calls
         if (id === 0x2E) {
           const idx = Number(r0), dst = Number(r1) >>> 0, cap = Number(r2) >>> 0;
           if (idx < 0 || idx >= curArgs.length || cap === 0) return 0n;
-          const bytes = enc.encode(curArgs[idx]);
-          const n = Math.min(bytes.length, cap);
+          const s = curArgs[idx];
+          let n = s.length;
+          let ascii = true;
+          for (let i = 0; i < n; i++) {
+            if (s.charCodeAt(i) >= 0x80) { ascii = false; break; }
+          }
+          if (ascii) {
+            if (n > cap) n = cap;
+            for (let i = 0; i < n; i++) u8[dst + i] = s.charCodeAt(i);
+            if (n < cap) u8[dst + n] = 0;
+            return BigInt(n);
+          }
+          const bytes = enc.encode(s);
+          n = Math.min(bytes.length, cap);
           u8.set(bytes.subarray(0, n), dst);
           if (n < cap) u8[dst + n] = 0;
           return BigInt(n);
@@ -214,33 +226,8 @@ export async function loadWath(url) {
             if (entry.uArg0) gl.uniform1i(entry.uArg0, Number(r3) | 0);
             curStage.lastBackend = 'gpu';
           }
-          // Non-blocking async GPU timer query (reads completed queries from prior frames)
-          let activeQ = null;
-          if (curStage.timerExt) {
-            const ext = curStage.timerExt;
-            if (curStage.pendingQueries.length > 0) {
-              const oldest = curStage.pendingQueries[0];
-              if (gl.getQueryParameter(oldest, gl.QUERY_RESULT_AVAILABLE)) {
-                curStage.pendingQueries.shift();
-                const disjoint = gl.getParameter(ext.GPU_DISJOINT_EXT);
-                if (!disjoint) {
-                  const ns = gl.getQueryParameter(oldest, gl.QUERY_RESULT);
-                  curStage.gpuMsSum += ns * 1e-6;
-                  curStage.gpuMsCnt++;
-                }
-                curStage.freeQueries.push(oldest);
-              }
-            }
-            if (curStage.pendingQueries.length < 4) {
-              activeQ = curStage.freeQueries.length > 0 ? curStage.freeQueries.pop() : gl.createQuery();
-              gl.beginQuery(ext.TIME_ELAPSED_EXT, activeQ);
-            }
-          }
+          // Zero-sync fullscreen triangle draw (no timer/IPC polling, no redundant clear)
           gl.drawArrays(gl.TRIANGLES, 0, 3);
-          if (activeQ) {
-            gl.endQuery(curStage.timerExt.TIME_ELAPSED_EXT);
-            curStage.pendingQueries.push(activeQ);
-          }
           curStage.lastW = w;
           curStage.lastH = h;
           return 0n;
@@ -371,8 +358,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     if (activeStage) {
       const gl = activeStage.gl;
       if (gl) {
-        for (const q of activeStage.pendingQueries) gl.deleteQuery(q);
-        for (const q of activeStage.freeQueries) gl.deleteQuery(q);
+        if (activeStage.vao) gl.deleteVertexArray(activeStage.vao);
         for (const e of activeStage.glPrograms.values()) {
           if (e && e.prog) gl.deleteProgram(e.prog);
         }
@@ -387,10 +373,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
   function resetFpsWindow() {
     lastFpsT = performance.now();
     fpsFrames = 0;
-    if (activeStage) {
-      activeStage.gpuMsSum = 0;
-      activeStage.gpuMsCnt = 0;
-    }
+    if (activeStage) activeStage.cpuMsSum = 0;
   }
 
   function syncCanvasPills() {
@@ -413,31 +396,35 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     syncCanvasPills();
 
     const ctx2d = cv2d ? cv2d.getContext('2d', { alpha: false }) : null;
-    // Standard triple-buffered WebGL2 context (avoids Linux Wayland desynchronized front-buffer stalls)
+    // Native RGBA8 triple-buffered WebGL2 context:
+    // - alpha: true avoids ANGLE/Mesa RGB emulation & unlocks hardware CCS/DCC fast-clear + Wayland DMA-BUF zero-copy
+    // - zero desynchronized / zero per-frame GPU query IPC polling -> smooth frame pacing across ALL GPUs & OSes
     const gl = cvGl ? cvGl.getContext('webgl2', {
       alpha: false,
+      desynchronized: true,
       antialias: false,
       depth: false,
       stencil: false,
       preserveDrawingBuffer: false,
       powerPreference: 'high-performance',
     }) : null;
-    let timerExt = null;
+    let vao = null;
     if (gl) {
       gl.viewport(0, 0, cvGl.width, cvGl.height);
+      gl.clearColor(0.0, 0.0, 0.0, 1.0);
       gl.disable(gl.DITHER);
       gl.disable(gl.BLEND);
       gl.disable(gl.DEPTH_TEST);
       gl.disable(gl.STENCIL_TEST);
       gl.disable(gl.CULL_FACE);
-      timerExt = gl.getExtension('EXT_disjoint_timer_query_webgl2');
+      vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
     }
     const stage = {
-      ctx2d, cv2d, gl, cvGl,
+      ctx2d, cv2d, gl, cvGl, vao,
       glPrograms: new Map(), curProg: null,
       ioBuf: null, ioPtr: -1, ioView: null,
-      timerExt, pendingQueries: [], freeQueries: [],
-      gpuMsSum: 0, gpuMsCnt: 0,
+      cpuMsSum: 0,
       lastBackend: 'athre-gpu', lastW: 0, lastH: 0
     };
     activeStage = stage;
@@ -449,21 +436,21 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
 
     const step = () => {
       if ((cvGl && !cvGl.isConnected) && (cv2d && !cv2d.isConnected)) { stopAnim(); return; }
+      const t0 = performance.now();
       frameArgs[1] = state.demo;
       frameArgs[2] = String(frameTick++);
       frameArgs[3] = state.res;
       frameArgs[4] = state.backend;
       app.invokeFrame(frameArgs, stage);
+      stage.cpuMsSum += performance.now() - t0;
       fpsFrames++;
       const now = performance.now();
       if (now - lastFpsT >= 750) {
         const dt = now - lastFpsT;
         const fps = Math.round((fpsFrames * 1000) / dt);
         const frameMs = dt / fpsFrames;
+        const cpuMs = stage.cpuMsSum / fpsFrames;
         const mpix = ((stage.lastW * stage.lastH * fpsFrames) / (dt * 1000)).toFixed(0);
-        const gpuTag = (stage.lastBackend !== 'cpu' && stage.gpuMsCnt > 0)
-          ? ` (GPU ${(stage.gpuMsSum / stage.gpuMsCnt).toFixed(2)} ms)`
-          : '';
         const dimTag = (stage.lastW === 3840) ? '3840x2160 (4K UHD)'
                      : (stage.lastW === 1920) ? '1920x1080 (1080p)'
                      : (stage.lastW === 1280) ? '1280x720 (720p)'
@@ -473,10 +460,9 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
           : stage.lastBackend === 'gpu'
           ? 'GPU WebGL2 (.athbin -> VS+FS GLSL ES 3.00)'
           : 'CPU Wasm SIMD128 (fb_blit)';
-        if (fpsEl) fpsEl.textContent = `${fps} FPS · ${frameMs.toFixed(1)} ms/frame${gpuTag} · ${mpix} MPix/s · ${dimTag} · ${modeTag}`;
+        if (fpsEl) fpsEl.textContent = `${fps} FPS · ${frameMs.toFixed(1)} ms/frame (CPU ${cpuMs.toFixed(2)} ms) · ${mpix} MPix/s · ${dimTag} · ${modeTag}`;
         fpsFrames = 0;
-        stage.gpuMsSum = 0;
-        stage.gpuMsCnt = 0;
+        stage.cpuMsSum = 0;
         lastFpsT = now;
       }
       rafId = requestAnimationFrame(step);

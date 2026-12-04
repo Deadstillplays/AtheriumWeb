@@ -414,9 +414,9 @@ fn _render_terrain(fb: int, w: int, h: int, tick: int) {
 // Build live animated ATHRE 3D Raytracing Scene into 1 KiB Smart I/O block
 fn _build_athre_3d_scene(sc: int, tick: int) {
     let t: float = tick * 0.025;
-    athre_init(sc);
-    athre_clear_scene(sc);
+    mem_fill(sc, 1024, 0);
     athre_set_time(sc, t);
+    athre_set_flags(sc, ATHRE_FLAG_ALL);
     athre_set_ground(sc, 0.0, 0.85, 0.36);
     athre_set_fog(sc, 0.022, 0.14, 1.18);
 
@@ -445,8 +445,7 @@ fn _build_athre_3d_scene(sc: int, tick: int) {
 // Build live animated ATHRE 2D Lighting, SDF & Soft Shadows Scene into 1 KiB Smart I/O block
 fn _build_athre_2d_scene(sc: int, tick: int) {
     let t: float = tick * 0.032;
-    athre_init(sc);
-    athre_clear_scene(sc);
+    mem_fill(sc, 1024, 0);
     athre_set_time(sc, t);
 
     // 2 orbiting colored 2D point lights casting live raycasted soft shadows
