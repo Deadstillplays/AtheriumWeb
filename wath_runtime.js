@@ -347,6 +347,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
   applyTheme(state.theme);
 
   const metaLine = `${app.meta.crc32_hex}|${app.meta.total_bytes}|${app.meta.wasm_bytes}|${app.meta.athbin_bytes}|${app.meta.mem_pages}|${app.meta.boot_ms}|${app.meta.gpu_shader_count}`;
+  // User orbit camera (ATHRE 3D). mode 0 = auto orbit, 1 = manual. yaw/pitch in radians, dist in world units.
+  const cam = { mode: 0, yaw: 0, pitch: 0.19, dist: 6.35 };
   let rafId = 0;
   let activeStage = null;
   let frameTick = 0;
@@ -432,7 +434,73 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const fpsEl = document.getElementById('wath-fps');
     lastFpsT = performance.now();
     fpsFrames = 0;
-    const frameArgs = ['frame', state.demo, '0', state.res, state.backend];
+    const frameArgs = ['frame', state.demo, '0', state.res, state.backend, '0', '0', '190', '635'];
+
+    // --- Mouse / touch / pen camera control (Pointer Events: drag = orbit, wheel / pinch = zoom, double-tap = auto) ---
+    if (cvGl) {
+      const TAU = Math.PI * 2;
+      const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+      const takeControl = () => {
+        if (cam.mode === 0) {
+          cam.yaw = ((frameTick * 0.025 * 0.55) % TAU);
+          cam.pitch = 0.19;
+          cam.dist = 6.35;
+          cam.mode = 1;
+        }
+      };
+      const ptrs = new Map();
+      let pinchD = 0;
+      cvGl.addEventListener('pointerdown', (e) => {
+        if (state.demo !== '0') return;
+        cvGl.setPointerCapture(e.pointerId);
+        ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        cvGl.classList.add('dragging');
+        takeControl();
+        if (ptrs.size === 2) {
+          const [p, q] = [...ptrs.values()];
+          pinchD = Math.hypot(p.x - q.x, p.y - q.y);
+        }
+        e.preventDefault();
+      });
+      cvGl.addEventListener('pointermove', (e) => {
+        const p = ptrs.get(e.pointerId);
+        if (!p) return;
+        const dx = e.clientX - p.x, dy = e.clientY - p.y;
+        p.x = e.clientX; p.y = e.clientY;
+        if (ptrs.size === 1) {
+          cam.yaw -= dx * 0.006;
+          cam.pitch = clamp(cam.pitch + dy * 0.005, -0.1, 1.45);
+        } else if (ptrs.size === 2) {
+          const [a, b] = [...ptrs.values()];
+          const d = Math.hypot(a.x - b.x, a.y - b.y);
+          if (pinchD > 0 && d > 0) cam.dist = clamp(cam.dist * (pinchD / d), 2.5, 16);
+          pinchD = d;
+        }
+        e.preventDefault();
+      });
+      const endPtr = (e) => {
+        ptrs.delete(e.pointerId);
+        pinchD = 0;
+        if (ptrs.size === 0) cvGl.classList.remove('dragging');
+      };
+      cvGl.addEventListener('pointerup', endPtr);
+      cvGl.addEventListener('pointercancel', endPtr);
+      cvGl.addEventListener('wheel', (e) => {
+        if (state.demo !== '0') return;
+        e.preventDefault();
+        takeControl();
+        cam.dist = clamp(cam.dist * Math.exp(e.deltaY * 0.0012), 2.5, 16);
+      }, { passive: false });
+      cvGl.addEventListener('dblclick', () => { cam.mode = 0; });
+      // Double-tap (touch) -> back to auto camera
+      let lastTap = 0;
+      cvGl.addEventListener('pointerup', (e) => {
+        if (e.pointerType !== 'touch') return;
+        const now = performance.now();
+        if (now - lastTap < 300) cam.mode = 0;
+        lastTap = now;
+      });
+    }
 
     const step = () => {
       if ((cvGl && !cvGl.isConnected) && (cv2d && !cv2d.isConnected)) { stopAnim(); return; }
@@ -441,6 +509,10 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       frameArgs[2] = String(frameTick++);
       frameArgs[3] = state.res;
       frameArgs[4] = state.backend;
+      frameArgs[5] = cam.mode ? '1' : '0';
+      frameArgs[6] = String(Math.round(cam.yaw * 1000));
+      frameArgs[7] = String(Math.round(cam.pitch * 1000));
+      frameArgs[8] = String(Math.round(cam.dist * 100));
       app.invokeFrame(frameArgs, stage);
       stage.cpuMsSum += performance.now() - t0;
       fpsFrames++;

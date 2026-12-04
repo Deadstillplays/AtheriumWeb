@@ -271,6 +271,7 @@ fn render_wath_live(demo_id: int, meta_p: int, meta_l: int) {
     print("    <canvas id=\"wath-gl-canvas\" width=\"1920\" height=\"1080\"></canvas>\n");
     print("    <canvas id=\"wath-canvas\" width=\"480\" height=\"270\" style=\"display:none;\"></canvas>\n");
     print("    <div id=\"wath-fps\" class=\"fps-bar\">Starting WebAtherium 1080p/4K GPU shader pipeline...</div>\n");
+    print("    <div class=\"cam-hint\">ATHRE 3D camera: drag / swipe to orbit &middot; wheel / pinch to zoom &middot; double-click / double-tap for auto camera</div>\n");
     print("  </div>\n");
 
     // Live interactive compute tools
@@ -379,10 +380,18 @@ fn main() {
         let tl: int = (argc > 2) ? arg_get(2, theme_p, 30) : 0;
         let rl: int = (argc > 3) ? arg_get(3, cat_p, 30)   : 0;
         let bl: int = (argc > 4) ? arg_get(4, back_p, 30)  : 0;
+        let cml: int = (argc > 5) ? arg_get(5, query_p, 30)       : 0;
+        let cyl: int = (argc > 6) ? arg_get(6, query_p + 32, 30)  : 0;
+        let cpl: int = (argc > 7) ? arg_get(7, query_p + 64, 30)  : 0;
+        let cdl: int = (argc > 8) ? arg_get(8, query_p + 96, 30)  : 0;
         render_wath_frame(_parse_int_raw(demo_p, dl, 0),
                           _parse_int_raw(theme_p, tl, 0),
                           _parse_int_raw(cat_p, rl, 2),
-                          _parse_int_raw(back_p, bl, 1));
+                          _parse_int_raw(back_p, bl, 1),
+                          _parse_int_raw(query_p, cml, 0),
+                          _parse_int_raw(query_p + 32, cyl, 0),
+                          _parse_int_raw(query_p + 64, cpl, 190),
+                          _parse_int_raw(query_p + 96, cdl, 635));
         return;
     }
     if (_str_eq_raw(cmd_p, cmd_l, "sieve")) {
