@@ -114,7 +114,7 @@ function compileGpuProgram(gl, rawSrc) {
 
 export async function loadWath(url) {
   const tStart = performance.now();
-  const resp = await fetch(url);
+  const resp = await fetch(url, { cache: 'no-cache' });
   if (!resp.ok) throw new Error(`Failed to fetch ${url} (HTTP ${resp.status})`);
   const buf = await resp.arrayBuffer();
   const mod = parseWath(buf);
