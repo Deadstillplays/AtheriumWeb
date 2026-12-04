@@ -450,6 +450,7 @@ fn _build_athre_3d_scene(sc: int, tick: int, cam_mode: int, yaw_m: int, pitch_m:
     // 2 crisp 3D AABB monoliths casting sharp analytical shadows
     athre_add_box(sc, 2.35, 0.95, -1.15, 0.52, 0.95, 0.52, 0.18, 0.72, 0.86, 0.48);
     athre_add_box(sc, -2.45, 0.55, -1.45, 0.65, 0.55, 0.65, 0.56, 0.36, 0.92, 0.35);
+    athre_finalize_bounds(sc);
 }
 
 // Build live animated ATHRE 2D Lighting, SDF & Soft Shadows Scene into 1 KiB Smart I/O block

@@ -348,7 +348,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
 
   const metaLine = `${app.meta.crc32_hex}|${app.meta.total_bytes}|${app.meta.wasm_bytes}|${app.meta.athbin_bytes}|${app.meta.mem_pages}|${app.meta.boot_ms}|${app.meta.gpu_shader_count}`;
   // User orbit camera (ATHRE 3D). mode 0 = auto orbit, 1 = manual. yaw/pitch in radians, dist in world units.
-  const cam = { mode: 0, yaw: 0, pitch: 0.19, dist: 6.35 };
+  const cam = { mode: 0, yaw: 0, pitch: 0.19, dist: 6.35, animate: false, frozenTick: 0 };
   let rafId = 0;
   let activeStage = null;
   let frameTick = 0;
@@ -375,7 +375,11 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
   function resetFpsWindow() {
     lastFpsT = performance.now();
     fpsFrames = 0;
-    if (activeStage) activeStage.cpuMsSum = 0;
+    if (activeStage) {
+      activeStage.cpuMsSum = 0;
+      activeStage.dts.length = 0;
+      activeStage.prevT = 0;
+    }
   }
 
   function syncCanvasPills() {
@@ -387,6 +391,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     });
     root.querySelectorAll('[data-wath-backend]').forEach((b) => {
       b.classList.toggle('active', b.getAttribute('data-wath-backend') === state.backend);
+    });    root.querySelectorAll('[data-wath-action="toggle-anim"]').forEach((b) => {
+      b.classList.toggle('active', cam.animate);
     });
   }
 
@@ -426,7 +432,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       ctx2d, cv2d, gl, cvGl, vao,
       glPrograms: new Map(), curProg: null,
       ioBuf: null, ioPtr: -1, ioView: null,
-      cpuMsSum: 0,
+      cpuMsSum: 0, dts: [], prevT: 0,
       lastBackend: 'athre-gpu', lastW: 0, lastH: 0
     };
     activeStage = stage;
@@ -442,9 +448,12 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
       const takeControl = () => {
         if (cam.mode === 0) {
-          cam.yaw = ((frameTick * 0.025 * 0.55) % TAU);
-          cam.pitch = 0.19;
-          cam.dist = 6.35;
+          const t = frameTick * 0.025;
+          const dy = 1.2 + Math.sin(t * 0.4) * 0.45;
+          cam.yaw = (t * 0.55) % TAU;
+          cam.dist = Math.hypot(6.2, dy);
+          cam.pitch = Math.atan2(dy, 6.2);
+          cam.frozenTick = frameTick;
           cam.mode = 1;
         }
       };
@@ -491,32 +500,47 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         takeControl();
         cam.dist = clamp(cam.dist * Math.exp(e.deltaY * 0.0012), 2.5, 16);
       }, { passive: false });
-      cvGl.addEventListener('dblclick', () => { cam.mode = 0; });
+      const returnAuto = () => {
+        if (!cam.animate && cam.mode === 1) frameTick = cam.frozenTick;
+        cam.mode = 0;
+      };
+      cvGl.addEventListener('dblclick', returnAuto);
       // Double-tap (touch) -> back to auto camera
       let lastTap = 0;
       cvGl.addEventListener('pointerup', (e) => {
         if (e.pointerType !== 'touch') return;
         const now = performance.now();
-        if (now - lastTap < 300) cam.mode = 0;
+        if (now - lastTap < 300) returnAuto();
         lastTap = now;
       });
     }
 
+    let lastSceneTick = -1, lastCamMode = -1, lastYawM = 1e9, lastPitchM = 1e9, lastDistC = -1;
     const step = () => {
       if ((cvGl && !cvGl.isConnected) && (cv2d && !cv2d.isConnected)) { stopAnim(); return; }
       const t0 = performance.now();
       frameArgs[1] = state.demo;
-      frameArgs[2] = String(frameTick++);
+      const sceneTick = (state.demo === '0' && cam.mode === 1 && !cam.animate) ? cam.frozenTick : frameTick;
+      frameTick++;
+      if (sceneTick !== lastSceneTick) { lastSceneTick = sceneTick; frameArgs[2] = String(sceneTick); }
       frameArgs[3] = state.res;
       frameArgs[4] = state.backend;
-      frameArgs[5] = cam.mode ? '1' : '0';
-      frameArgs[6] = String(Math.round(cam.yaw * 1000));
-      frameArgs[7] = String(Math.round(cam.pitch * 1000));
-      frameArgs[8] = String(Math.round(cam.dist * 100));
+      const cm = cam.mode ? 1 : 0;
+      if (cm !== lastCamMode) { lastCamMode = cm; frameArgs[5] = cm ? '1' : '0'; }
+      if (cm) {
+        const ym = Math.round(cam.yaw * 1000);
+        const pm = Math.round(cam.pitch * 1000);
+        const dc = Math.round(cam.dist * 100);
+        if (ym !== lastYawM)   { lastYawM = ym;   frameArgs[6] = String(ym); }
+        if (pm !== lastPitchM) { lastPitchM = pm; frameArgs[7] = String(pm); }
+        if (dc !== lastDistC)  { lastDistC = dc;  frameArgs[8] = String(dc); }
+      }
       app.invokeFrame(frameArgs, stage);
       stage.cpuMsSum += performance.now() - t0;
       fpsFrames++;
       const now = performance.now();
+      if (stage.prevT) stage.dts.push(now - stage.prevT);
+      stage.prevT = now;
       if (now - lastFpsT >= 750) {
         const dt = now - lastFpsT;
         const fps = Math.round((fpsFrames * 1000) / dt);
@@ -532,7 +556,12 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
           : stage.lastBackend === 'gpu'
           ? 'GPU WebGL2 (.athbin -> VS+FS GLSL ES 3.00)'
           : 'CPU Wasm SIMD128 (fb_blit)';
-        if (fpsEl) fpsEl.textContent = `${fps} FPS · ${frameMs.toFixed(1)} ms/frame (CPU ${cpuMs.toFixed(2)} ms) · ${mpix} MPix/s · ${dimTag} · ${modeTag}`;
+        const sd = stage.dts.slice().sort((a, b) => a - b);
+        const p99 = sd.length ? sd[Math.min(sd.length - 1, Math.floor(sd.length * 0.99))] : 0;
+        const worst = sd.length ? sd[sd.length - 1] : 0;
+        const hitches = sd.filter((v) => v > 25).length;
+        stage.dts.length = 0;
+        if (fpsEl) fpsEl.textContent = `${fps} FPS · ${frameMs.toFixed(1)} ms/frame (p99 ${p99.toFixed(1)} · worst ${worst.toFixed(1)} · hitches ${hitches}) · CPU ${cpuMs.toFixed(2)} ms · ${mpix} MPix/s · ${dimTag} · ${modeTag}`;
         fpsFrames = 0;
         stage.cpuMsSum = 0;
         lastFpsT = now;
@@ -613,6 +642,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const act = ev.target.closest('[data-wath-action]');
     if (act) {
       const a = act.getAttribute('data-wath-action');
+      if (a === 'toggle-anim') { cam.animate = !cam.animate; syncCanvasPills(); return; }
       if (a === 'clear-search') { state.query = ''; render(false); return; }
       if (a === 'sieve') {
         const out = document.getElementById('wath-sieve-out');
