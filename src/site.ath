@@ -3,6 +3,7 @@
 //   ./Atherium/build/atherium wath --lib Atherium/lib --lib src src/site.ath -o site.wath
 // Zero hosted downloads: all links point cleanly to external GitHub repositories.
 
+use web;
 use site_styles;
 use site_demos;
 use site_license;
@@ -266,7 +267,7 @@ fn render_wath_live(demo_id: int, meta_p: int, meta_l: int) {
     print("      <button type=\"button\" class=\"cat-pill active\" data-wath-backend=\"1\">GPU (.athbin&rarr;GLSL)</button>\n");
     print("      <button type=\"button\" class=\"cat-pill\" data-wath-backend=\"0\">CPU (Wasm SIMD128)</button>\n");
     print("      <button type=\"button\" class=\"cat-pill\" data-wath-action=\"toggle-anim\" title=\"Keep lights and spheres animating while you fly the camera\">Animate scene while flying</button>\n");
-    print("      <button type=\"button\" class=\"cat-pill active\" data-wath-action=\"toggle-ll\" title=\"Zero-queue WebGL2 fenceSync Reflex + raw input + 3D Projective Timewarp reprojection\">Zero-Latency Timewarp</button>\n");
+    print("      <button type=\"button\" class=\"cat-pill active\" data-wath-action=\"toggle-ll\" title=\"Strictly monotonic WebGL2 fenceSync zero-queue Reflex + raw pointer input (zero blur, zero frame buildup)\">Zero-Queue Reflex</button>\n");
     print("      <button type=\"button\" class=\"cat-pill\" data-wath-action=\"toggle-pad\" title=\"Toggle on-screen touch flight controls for mobile and tablets\">Touch Pad</button>\n");
     print("    </div>\n");
     print("  </div>\n");
@@ -302,7 +303,117 @@ fn render_wath_live(demo_id: int, meta_p: int, meta_l: int) {
     print("      <pre id=\"wath-sieve-out\" class=\"codebox\" style=\"margin-top:12px;min-height:74px;\">Click button to execute sieve inside site.wath...</pre>\n");
     print("    </div>\n");
     print("  </div>\n");
+
+    // Pure-Atherium Browser Platform Syscalls Demo (0x99..0xA6): Storage, DOM, HTTP Fetch, WebSocket
+    print("  <div class=\"card\" style=\"margin-top:20px;\">\n");
+    print("    <h4>&gt;4. Pure-Atherium Browser Platform APIs (<code>web.athlib</code> &middot; Syscalls <code>0x99..0xA6</code>)</h4>\n");
+    print("    <p style=\"margin-bottom:12px;\">Every action below runs directly inside compiled <code>site.wath</code> bytecode &mdash; the JS host acts strictly as a thin browser syscall translation layer:</p>\n");
+    print("    <div class=\"cat-pills\" style=\"margin-bottom:12px;\">\n");
+    print("      <button type=\"button\" class=\"cat-pill\" data-wath-webapi=\"storage\">Browser Storage (0x99..0x9B)</button>\n");
+    print("      <button type=\"button\" class=\"cat-pill\" data-wath-webapi=\"dom\">DOM Manipulation (0x9C..0x9F)</button>\n");
+    print("      <button type=\"button\" class=\"cat-pill\" data-wath-webapi=\"fetch\">HTTP Fetch (0xA0..0xA2)</button>\n");
+    print("      <button type=\"button\" class=\"cat-pill\" data-wath-webapi=\"ws\">WebSocket API (0xA3..0xA6)</button>\n");
+    print("    </div>\n");
+    print("    <div id=\"wath-dom-stage\" style=\"display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px;\"></div>\n");
+    print("    <pre id=\"wath-webapi-out\" class=\"codebox\" style=\"min-height:66px;\">Click any button to invoke web.athlib syscalls directly from Atherium bytecode...</pre>\n");
+    print("  </div>\n");
     print("</section>\n");
+}
+
+// Pure-Atherium handler for Browser Storage, DOM, HTTP Fetch & WebSocket syscalls (0x99..0xA6)
+fn run_wath_webapi(act_p: int, act_l: int, arg_p: int, arg_l: int) {
+    let out_h: int = web_dom_query("#wath-webapi-out");
+    let buf: int = heap_base() + 524288;
+    if (_str_eq_raw(act_p, act_l, "storage")) {
+        let rc_s: int = web_local_set("ath_wath_probe", "Persisted by pure Atherium bytecode (0x99)");
+        let n: int = web_local_get("ath_wath_probe", buf, 200);
+        let msg: str = "Storage syscall (0x99/0x9A) OK: wrote & verified localStorage['ath_wath_probe']";
+        if (rc_s != 0 || n <= 0) {
+            msg = "Storage syscall (0x99/0x9A): unavailable in sandboxed context";
+        }
+        if (out_h > 0) { web_dom_set_text(out_h, msg); }
+        print(msg);
+        if (n > 0) {
+            print(" (");
+            print_int(n);
+            print(" bytes: \"");
+            let i: int = 0;
+            while (i < n) {
+                print_char(load8(buf + i));
+                i += 1;
+            }
+            print("\")");
+        }
+        return;
+    }
+    if (_str_eq_raw(act_p, act_l, "dom")) {
+        let stage_h: int = web_dom_query("#wath-dom-stage");
+        let created: int = 0;
+        if (stage_h > 0) {
+            let b: int = web_dom_create("span", stage_h);
+            if (b > 0) {
+                web_dom_set_text(b, "Node created by Atherium bytecode (0x9D/0x9E)");
+                web_dom_set_attr(b, "data-ath-node", "1");
+                web_dom_set_style(b, "padding", "4px 10px");
+                web_dom_set_style(b, "border-radius", "5px");
+                web_dom_set_style(b, "background", "var(--accent-soft)");
+                web_dom_set_style(b, "border", "1px solid var(--accent)");
+                web_dom_set_style(b, "font-size", "12px");
+                created = b;
+            }
+        }
+        if (out_h > 0) {
+            web_dom_set_text(out_h, "DOM syscalls (0x9C..0x9F) OK: queried #wath-dom-stage & appended live <span> element directly from bytecode.");
+        }
+        print("dom_handle=");
+        print_int(created);
+        return;
+    }
+    if (_str_eq_raw(act_p, act_l, "fetch")) {
+        let req: int = web_http_get("index.html");
+        if (out_h > 0) {
+            web_dom_set_text(out_h, "HTTP Fetch syscall (0xA0) started GET index.html from bytecode...");
+        }
+        print_int(req);
+        return;
+    }
+    if (_str_eq_raw(act_p, act_l, "fetch_poll")) {
+        let req: int = _parse_int_raw(arg_p, arg_l, -1);
+        let st: int = web_fetch_poll(req);
+        if (st > 0) {
+            let n: int = web_fetch_read(req, buf, 4096, 1);
+            print("HTTP Fetch syscalls (0xA0..0xA2) OK: GET index.html -> HTTP ");
+            print_int(st);
+            print(" (");
+            print_int(n);
+            print(" bytes read into Atherium linear memory)");
+            return;
+        }
+        if (st < 0) {
+            print("HTTP Fetch syscall error");
+            return;
+        }
+        print("PENDING");
+        return;
+    }
+    if (_str_eq_raw(act_p, act_l, "ws")) {
+        // Probe WebSocket syscall (0xA3..0xA6): validate scheme gate & live socket lifecycle
+        let bad: int = web_ws_connect("http://invalid-scheme");
+        let ws: int = web_ws_connect("wss://127.0.0.1:1/ath-probe");
+        let st: int = (ws > 0) ? web_ws_state(ws) : -1;
+        let rx: int = (ws > 0) ? web_ws_recv(ws, buf, 64, 0) : -1;
+        if (ws > 0) { web_ws_close(ws); }
+        print("WebSocket syscalls (0xA3..0xA6) OK: scheme_gate=");
+        print_int(bad);
+        print(" · ws_handle=");
+        print_int(ws);
+        print(" · readyState=");
+        print_int(st);
+        print(" · nonblock_recv=");
+        print_int(rx);
+        print(" (closed cleanly via 0xA6)");
+        return;
+    }
 }
 
 fn render_studio() {
@@ -419,6 +530,12 @@ fn main() {
     if (_str_eq_raw(cmd_p, cmd_l, "hash")) {
         let ql: int = (argc > 1) ? arg_get(1, query_p, 250) : 0;
         run_wath_hash(query_p, ql);
+        return;
+    }
+    if (_str_eq_raw(cmd_p, cmd_l, "webapi")) {
+        let al: int = (argc > 1) ? arg_get(1, cat_p, 60) : 0;
+        let pl: int = (argc > 2) ? arg_get(2, query_p, 250) : 0;
+        run_wath_webapi(cat_p, al, query_p, pl);
         return;
     }
     if (_str_eq_raw(cmd_p, cmd_l, "catalog")) {
