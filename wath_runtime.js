@@ -254,12 +254,15 @@ export async function loadWath(url) {
             curStage.justCompiled = true;
           }
           if (!entry) return -1n;
-          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
           if (curStage.cvGl.width !== w || curStage.cvGl.height !== h) {
             curStage.cvGl.width = w;
             curStage.cvGl.height = h;
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            gl.viewport(0, 0, w, h);
+          } else if (curStage.lastW !== w || curStage.lastH !== h) {
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            gl.viewport(0, 0, w, h);
           }
-          gl.viewport(0, 0, w, h);
           if (curStage.cvGl.style.display !== 'block') curStage.cvGl.style.display = 'block';
           if (curStage.cv2d && curStage.cv2d.style.display !== 'none') curStage.cv2d.style.display = 'none';
           if (curStage.curProg !== entry.prog) {
@@ -619,9 +622,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
           for (const q of activeStage.timerPool) { try { gl.deleteQuery(q); } catch (_) {} }
           activeStage.timerPool.length = 0;
         }
-        if (activeStage.reflex && activeStage.reflex.sync) {
-          gl.deleteSync(activeStage.reflex.sync);
-          activeStage.reflex.sync = null;
+        if (activeStage.reflex && activeStage.reflex.syncs) {
+          while (activeStage.reflex.syncs.length > 0) gl.deleteSync(activeStage.reflex.syncs.pop());
         }
         if (activeStage.vao) gl.deleteVertexArray(activeStage.vao);
         for (const e of activeStage.glPrograms.values()) {
@@ -642,9 +644,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       activeStage.cpuMsSum = 0;
       activeStage.dtCount = 0;
       activeStage.prevT = 0;
-      if (activeStage.reflex && activeStage.reflex.sync && activeStage.gl) {
-        try { activeStage.gl.deleteSync(activeStage.reflex.sync); } catch (_) {}
-        activeStage.reflex.sync = null;
+      if (activeStage.reflex && activeStage.reflex.syncs && activeStage.gl) {
+        while (activeStage.reflex.syncs.length > 0) { try { activeStage.gl.deleteSync(activeStage.reflex.syncs.pop()); } catch (_) {} }
       }
     }
   }
@@ -728,11 +729,12 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       state.backend = '0';
     }
     syncCanvasPills();
+    const isMobileTbdr = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
     const stage = {
       ctx2d, cv2d, gl, cvGl, vao, maxDim, contextLost: false,
-      timerExt, timerPool: [], timerPending: [],
-      invColor: (gl && typeof gl.invalidateFramebuffer === 'function') ? [gl.COLOR] : null,
-      reflex: { sync: null, realGpuMs: 0, hasRealTimer: false },
+      timerExt, timerPool: [], timerPending: [], frameSeq: 0,
+      invColor: (isMobileTbdr && gl && typeof gl.invalidateFramebuffer === 'function') ? [gl.COLOR] : null,
+      reflex: { syncs: [], realGpuMs: 0, hasRealTimer: false },
       glPrograms: new Map(), curProg: null,
       ioBuf: null, ioPtr: -1, ioView: null,
       cpuMsSum: 0, dtBuf: new Float64Array(256), dtSort: new Float64Array(256), dtCount: 0, prevT: 0,
@@ -879,7 +881,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         stage.glPrograms.clear();
         stage.curProg = null;
         stage.vao = null;
-        stage.reflex.sync = null;
+        stage.reflex.syncs.length = 0;
         if (fpsEl) fpsEl.textContent = 'WebGL2 context paused (restoring on return)...';
       };
       onCtxRestored = () => {
@@ -1021,30 +1023,37 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     bindCanvasPointer(cvGl);
     bindCanvasPointer(cv2d);
 
-    // Non-blocking EXT_disjoint_timer_query_webgl2 helpers (real sub-ms GPU time, zero stalls!)
+    // Non-blocking sampled EXT_disjoint_timer_query_webgl2 helpers:
+    // Samples 1 in 16 frames (~4 Hz) and only checks GPU_DISJOINT_EXT when a query completes,
+    // eliminating 60Hz synchronous Chromium GPU-process IPC round-trips!
     const drainGpuTimers = () => {
       const g = stage.gl, ext = stage.timerExt, rf = stage.reflex;
       if (!g || !ext || stage.contextLost || stage.timerPending.length === 0) return;
-      const disjoint = g.getParameter(ext.GPU_DISJOINT_EXT);
+      let checkedDisjoint = false, disjoint = false;
       while (stage.timerPending.length > 0) {
         const q = stage.timerPending[0];
         if (!g.getQueryParameter(q, g.QUERY_RESULT_AVAILABLE)) break;
+        if (!checkedDisjoint) {
+          disjoint = g.getParameter(ext.GPU_DISJOINT_EXT);
+          checkedDisjoint = true;
+        }
         stage.timerPending.shift();
         if (!disjoint) {
           const ns = g.getQueryParameter(q, g.QUERY_RESULT);
           if (ns > 0 && ns < 200e6) {
             const ms = ns * 1e-6;
-            rf.realGpuMs = rf.hasRealTimer ? (rf.realGpuMs * 0.75 + ms * 0.25) : ms;
+            rf.realGpuMs = rf.hasRealTimer ? (rf.realGpuMs * 0.70 + ms * 0.30) : ms;
             rf.hasRealTimer = true;
           }
         }
-        if (stage.timerPool.length < 6) stage.timerPool.push(q);
+        if (stage.timerPool.length < 4) stage.timerPool.push(q);
         else g.deleteQuery(q);
       }
     };
     const invokeTimed3D = () => {
       const g = stage.gl, ext = stage.timerExt;
-      if (g && ext && !stage.contextLost && stage.timerPending.length < 4) {
+      const sampleThis = ((stage.frameSeq++ & 15) === 0);
+      if (sampleThis && g && ext && !stage.contextLost && stage.timerPending.length < 2) {
         const q = stage.timerPool.length > 0 ? stage.timerPool.pop() : g.createQuery();
         g.beginQuery(ext.TIME_ELAPSED_EXT, q);
         app.invokeFrame(frameArgs, stage);
@@ -1061,7 +1070,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
 
     // Strictly monotonic, BeginMainFrame-aligned rAF loop:
     // - Direct zero-copy swapchain draw (100% native 1.0x resolution, zero FBO blur, zero time reversal)
-    // - WebGL2 fenceSync zero-queue-depth pacing (<= 1 frame in GPU queue, never piles stale frames!)
+    // - True Zero-Queue Reflex: sub-ms pointerrawupdate/getCoalescedEvents + immediate gl.flush() submission
+    //   aligned to Chromium's BeginMainFrame swapchain backpressure (ZERO artificial fence-IPC frame skips!)
     const step = (rafTs) => {
       rafId = 0;
       if ((cvGl && !cvGl.isConnected) && (cv2d && !cv2d.isConnected)) { stopAnim(); return; }
@@ -1097,55 +1107,35 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       const isPaused3d = (state.demo === '0' && cam.mode === 1 && !cam.animate);
       if (!isPaused3d) frameTick += dtSec * 60.0;
 
-      const useReflex3D = (state.lowLatency && state.demo === '0' && state.backend === '1' && stage.gl && !stage.contextLost && typeof stage.gl.fenceSync === 'function');
+      const useReflex3D = (state.lowLatency && state.demo === '0' && state.backend === '1' && stage.gl && !stage.contextLost);
       const rf = stage.reflex;
-      let gpuReady = true;
-      if (useReflex3D && rf.sync) {
-        const g = stage.gl;
-        if (g.getSyncParameter(rf.sync, g.SYNC_STATUS) === g.SIGNALED) {
-          g.deleteSync(rf.sync);
-          rf.sync = null;
-        } else {
-          // GPU still finishing previous frame: do NOT pile another stale frame into the queue!
-          // Per WebGL2 spec §2.2, modifying nothing preserves the previous completed swapchain buffer cleanly.
-          gpuReady = false;
-        }
-      } else if (!useReflex3D && rf.sync && stage.gl) {
-        try { stage.gl.deleteSync(rf.sync); } catch (_) {}
-        rf.sync = null;
-      }
 
       stage.justCompiled = false;
-      if (gpuReady) {
-        frameArgs[1] = state.demo;
-        const activeTick = isPaused3d ? cam.frozenTick : frameTick;
-        const sceneTickM = Math.round(activeTick * 1000);
-        if (sceneTickM !== lastSceneTick) { lastSceneTick = sceneTickM; frameArgs[2] = String(sceneTickM); }
-        frameArgs[3] = state.res;
-        frameArgs[4] = state.backend;
-        const cm = cam.mode ? 1 : 0;
-        if (cm !== lastCamMode) { lastCamMode = cm; frameArgs[5] = cm ? '1' : '0'; }
-        if (cm) {
-          const ex = Math.round(cam.ex * 10000);
-          const ey = Math.round(cam.ey * 10000);
-          const ez = Math.round(cam.ez * 10000);
-          const ym = Math.round(cam.yaw * 100000);
-          const pm = Math.round(cam.pitch * 100000);
-          if (ex !== lastEx)     { lastEx = ex;         frameArgs[6]  = String(ex); }
-          if (ey !== lastEy)     { lastEy = ey;         frameArgs[7]  = String(ey); }
-          if (ez !== lastEz)     { lastEz = ez;         frameArgs[8]  = String(ez); }
-          if (ym !== lastYawM)   { lastYawM = ym;       frameArgs[9]  = String(ym); }
-          if (pm !== lastPitchM) { lastPitchM = pm;     frameArgs[10] = String(pm); }
-        }
-        if (state.demo === '0' && state.backend === '1') {
-          invokeTimed3D();
-          if (useReflex3D) {
-            rf.sync = stage.gl.fenceSync(stage.gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-            stage.gl.flush();
-          }
-        } else {
-          app.invokeFrame(frameArgs, stage);
-        }
+      frameArgs[1] = state.demo;
+      const activeTick = isPaused3d ? cam.frozenTick : frameTick;
+      const sceneTickM = Math.round(activeTick * 1000);
+      if (sceneTickM !== lastSceneTick) { lastSceneTick = sceneTickM; frameArgs[2] = String(sceneTickM); }
+      frameArgs[3] = state.res;
+      frameArgs[4] = state.backend;
+      const cm = cam.mode ? 1 : 0;
+      if (cm !== lastCamMode) { lastCamMode = cm; frameArgs[5] = cm ? '1' : '0'; }
+      if (cm) {
+        const ex = Math.round(cam.ex * 10000);
+        const ey = Math.round(cam.ey * 10000);
+        const ez = Math.round(cam.ez * 10000);
+        const ym = Math.round(cam.yaw * 100000);
+        const pm = Math.round(cam.pitch * 100000);
+        if (ex !== lastEx)     { lastEx = ex;         frameArgs[6]  = String(ex); }
+        if (ey !== lastEy)     { lastEy = ey;         frameArgs[7]  = String(ey); }
+        if (ez !== lastEz)     { lastEz = ez;         frameArgs[8]  = String(ez); }
+        if (ym !== lastYawM)   { lastYawM = ym;       frameArgs[9]  = String(ym); }
+        if (pm !== lastPitchM) { lastPitchM = pm;     frameArgs[10] = String(pm); }
+      }
+      if (state.demo === '0' && state.backend === '1') {
+        invokeTimed3D();
+        if (useReflex3D) stage.gl.flush();
+      } else {
+        app.invokeFrame(frameArgs, stage);
       }
 
       const now = performance.now();
@@ -1158,10 +1148,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         rafId = requestAnimationFrame(step);
         return;
       }
-      if (gpuReady) {
-        stage.cpuMsSum += now - t0;
-        fpsFrames++;
-      }
+      stage.cpuMsSum += now - t0;
+      fpsFrames++;
       if (stage.prevT) {
         const d = rafTs - stage.prevT;
         if (d > 0 && stage.dtCount < 256) stage.dtBuf[stage.dtCount++] = d;
