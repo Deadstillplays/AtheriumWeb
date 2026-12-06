@@ -121,6 +121,7 @@ export async function loadWath(url) {
   const mod = parseWath(buf);
   const dec = new TextDecoder();
   const enc = new TextEncoder();
+  const BI = Array.from({ length: 65 }, (_, i) => BigInt(i));
 
   let mem = null;
   let memBuf = null;
@@ -158,7 +159,7 @@ export async function loadWath(url) {
         const u8 = memU8;
         const dv = memDv;
         // SYS_ARG_COUNT (0x2D)
-        if (id === 0x2D) return BigInt(curArgs.length);
+        if (id === 0x2D) return curArgs.length < 65 ? BI[curArgs.length] : BigInt(curArgs.length);
         // SYS_ARG_GET (0x2E) — zero-allocation ASCII fast path for per-frame calls
         if (id === 0x2E) {
           const idx = Number(r0), dst = Number(r1) >>> 0, cap = Number(r2) >>> 0;
@@ -173,13 +174,13 @@ export async function loadWath(url) {
             if (n > cap) n = cap;
             for (let i = 0; i < n; i++) u8[dst + i] = s.charCodeAt(i);
             if (n < cap) u8[dst + n] = 0;
-            return BigInt(n);
+            return n < 65 ? BI[n] : BigInt(n);
           }
           const bytes = enc.encode(s);
           n = Math.min(bytes.length, cap);
           u8.set(bytes.subarray(0, n), dst);
           if (n < cap) u8[dst + n] = 0;
-          return BigInt(n);
+          return n < 65 ? BI[n] : BigInt(n);
         }
         // SYS_GPU_DISPATCH_2D (0x97) & SYS_GPU_DISPATCH_IO (0x98):
         //   0x97: R0=fn_pc, R1=w, R2=h, R3=arg0
@@ -196,6 +197,7 @@ export async function loadWath(url) {
           if (entry === undefined) {
             entry = compileGpuProgram(gl, fragSrc);
             curStage.glPrograms.set(fnPc, entry);
+            curStage.justCompiled = true;
           }
           if (!entry) return -1n;
           if (curStage.cvGl.width !== w || curStage.cvGl.height !== h) {
@@ -380,7 +382,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     fpsFrames = 0;
     if (activeStage) {
       activeStage.cpuMsSum = 0;
-      activeStage.dts.length = 0;
+      activeStage.dtCount = 0;
       activeStage.prevT = 0;
     }
   }
@@ -407,12 +409,12 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     syncCanvasPills();
 
     const ctx2d = cv2d ? cv2d.getContext('2d', { alpha: false }) : null;
-    // Low-latency native RGBA8 WebGL2 context:
+    // Compositor-synced native RGBA8 WebGL2 context:
     // - alpha: true avoids ANGLE/Mesa RGB emulation & unlocks hardware CCS/DCC fast-clear + Wayland DMA-BUF zero-copy
-    // - desynchronized: true bypasses 2-3 frame triple-buffered VSync input queue lag & 60->30 FPS cliff under desktop noise
+    // - desynchronized: false prevents single-buffer overlay-demotion hitches during DOM HUD updates & windowed compositing
     const gl = cvGl ? cvGl.getContext('webgl2', {
       alpha: true,
-      desynchronized: true,
+      desynchronized: false,
       antialias: false,
       depth: false,
       stencil: false,
@@ -435,7 +437,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       ctx2d, cv2d, gl, cvGl, vao,
       glPrograms: new Map(), curProg: null,
       ioBuf: null, ioPtr: -1, ioView: null,
-      cpuMsSum: 0, dts: [], prevT: 0,
+      cpuMsSum: 0, dtBuf: new Float64Array(256), dtSort: new Float64Array(256), dtCount: 0, prevT: 0,
+      justCompiled: false,
       lastBackend: 'athre-gpu', lastW: 0, lastH: 0
     };
     activeStage = stage;
@@ -449,15 +452,14 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
     const takeControl = () => {
       if (cam.mode === 0) {
-        const ft = Math.floor(frameTick);
-        const t = ft * 0.025;
+        const t = frameTick * 0.025;
         cam.ex = Math.sin(t * 0.42) * 7.8;
         cam.ey = 2.65 + Math.sin(t * 0.35) * 0.55;
         cam.ez = Math.cos(t * 0.42) * 7.8;
         const dx = -cam.ex, dy = 1.05 - cam.ey, dz = -cam.ez;
         cam.yaw = Math.atan2(dx, dz);
         cam.pitch = Math.atan2(dy, Math.hypot(dx, dz));
-        cam.frozenTick = ft;
+        cam.frozenTick = frameTick;
         cam.mode = 1;
       }
     };
@@ -598,8 +600,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       frameArgs[1] = state.demo;
       const isPaused3d = (state.demo === '0' && cam.mode === 1 && !cam.animate);
       if (!isPaused3d) frameTick += dtSec * 60.0;
-      const sceneTick = Math.floor(isPaused3d ? cam.frozenTick : frameTick);
-      if (sceneTick !== lastSceneTick) { lastSceneTick = sceneTick; frameArgs[2] = String(sceneTick); }
+      const sceneTickM = Math.round((isPaused3d ? cam.frozenTick : frameTick) * 1000);
+      if (sceneTickM !== lastSceneTick) { lastSceneTick = sceneTickM; frameArgs[2] = String(sceneTickM); }
       frameArgs[3] = state.res;
       frameArgs[4] = state.backend;
       const cm = cam.mode ? 1 : 0;
@@ -616,11 +618,24 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         if (ym !== lastYawM)   { lastYawM = ym;       frameArgs[9]  = String(ym); }
         if (pm !== lastPitchM) { lastPitchM = pm;     frameArgs[10] = String(pm); }
       }
+      stage.justCompiled = false;
       app.invokeFrame(frameArgs, stage);
-      stage.cpuMsSum += performance.now() - t0;
-      fpsFrames++;
       const now = performance.now();
-      if (stage.prevT) stage.dts.push(now - stage.prevT);
+      if (stage.justCompiled) {
+        stage.prevT = now;
+        lastFpsT = now;
+        fpsFrames = 0;
+        stage.cpuMsSum = 0;
+        stage.dtCount = 0;
+        rafId = requestAnimationFrame(step);
+        return;
+      }
+      stage.cpuMsSum += now - t0;
+      fpsFrames++;
+      if (stage.prevT) {
+        const d = now - stage.prevT;
+        if (stage.dtCount < 256) stage.dtBuf[stage.dtCount++] = d;
+      }
       stage.prevT = now;
       if (now - lastFpsT >= 750) {
         const dt = now - lastFpsT;
@@ -633,16 +648,22 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
                      : (stage.lastW === 1280) ? '1280x720 (720p)'
                      : `${stage.lastW}x${stage.lastH}`;
         const modeTag = stage.lastBackend === 'athre-gpu'
-          ? 'ATHRE Smart I/O GPU (.athbin -> VS+FS GLSL ES 3.00)'
+          ? 'ATHRE GPU (.athbin -> GLSL ES 3.00)'
           : stage.lastBackend === 'gpu'
-          ? 'GPU WebGL2 (.athbin -> VS+FS GLSL ES 3.00)'
+          ? 'GPU WebGL2 (.athbin -> GLSL ES 3.00)'
           : 'CPU Wasm SIMD128 (fb_blit)';
-        const sd = stage.dts.slice().sort((a, b) => a - b);
-        const p99 = sd.length ? sd[Math.min(sd.length - 1, Math.floor(sd.length * 0.99))] : 0;
-        const worst = sd.length ? sd[sd.length - 1] : 0;
-        const hitches = sd.filter((v) => v > 25).length;
-        stage.dts.length = 0;
-        if (fpsEl) fpsEl.textContent = `${fps} FPS · ${frameMs.toFixed(1)} ms/frame (p99 ${p99.toFixed(1)} · worst ${worst.toFixed(1)} · hitches ${hitches}) · CPU ${cpuMs.toFixed(2)} ms · ${mpix} MPix/s · ${dimTag} · ${modeTag}`;
+        const nDt = stage.dtCount;
+        let p99 = 0, worst = 0, hitches = 0;
+        if (nDt > 0) {
+          const sub = stage.dtSort.subarray(0, nDt);
+          sub.set(stage.dtBuf.subarray(0, nDt));
+          sub.sort();
+          p99 = sub[Math.min(nDt - 1, Math.floor(nDt * 0.99))];
+          worst = sub[nDt - 1];
+          for (let k = nDt - 1; k >= 0 && sub[k] > 25; k--) hitches++;
+        }
+        stage.dtCount = 0;
+        if (fpsEl) fpsEl.textContent = `${fps} FPS · ${frameMs.toFixed(1)} ms (p99 ${p99.toFixed(1)} · max ${worst.toFixed(1)} · hitches ${hitches}) · CPU ${cpuMs.toFixed(2)} ms · ${mpix} MPix/s · ${dimTag} · ${modeTag}`;
         fpsFrames = 0;
         stage.cpuMsSum = 0;
         lastFpsT = now;
