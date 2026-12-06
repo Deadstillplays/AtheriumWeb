@@ -266,6 +266,7 @@ fn render_wath_live(demo_id: int, meta_p: int, meta_l: int) {
     print("      <button type=\"button\" class=\"cat-pill active\" data-wath-backend=\"1\">GPU (.athbin&rarr;GLSL)</button>\n");
     print("      <button type=\"button\" class=\"cat-pill\" data-wath-backend=\"0\">CPU (Wasm SIMD128)</button>\n");
     print("      <button type=\"button\" class=\"cat-pill\" data-wath-action=\"toggle-anim\" title=\"Keep lights and spheres animating while you fly the camera\">Animate scene while flying</button>\n");
+    print("      <button type=\"button\" class=\"cat-pill active\" data-wath-action=\"toggle-ll\" title=\"Zero-queue WebGL2 fenceSync Reflex + raw input + 3D Projective Timewarp reprojection\">Zero-Latency Timewarp</button>\n");
     print("      <button type=\"button\" class=\"cat-pill\" data-wath-action=\"toggle-pad\" title=\"Toggle on-screen touch flight controls for mobile and tablets\">Touch Pad</button>\n");
     print("    </div>\n");
     print("  </div>\n");

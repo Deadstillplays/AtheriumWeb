@@ -10,6 +10,86 @@ void main() {
   gl_Position = vec4(p, 0.0, 1.0);
 }`;
 
+// VR-grade 3D Projective Timewarp Reprojection + 4-tap Clamped CAS Sharpening (GLSL ES 3.00)
+// Reprojects exact world-space camera rays from the latest completed raytraced frame into the
+// current sub-millisecond camera orientation (exact H = K * R_old^T * R_new * K^-1 + parallax).
+const TIMEWARP_FS = `#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+uniform vec2 u_res;
+uniform float u_fov_tan;
+uniform vec3 u_old_fwd;
+uniform vec3 u_old_rgt;
+uniform vec3 u_old_up;
+uniform vec3 u_new_fwd;
+uniform vec3 u_new_rgt;
+uniform vec3 u_new_up;
+uniform vec3 u_delta_pos;
+uniform float u_focus_d;
+uniform float u_sharp;
+out vec4 fragColor;
+void main() {
+  vec2 half_wh = u_res * 0.5;
+  float px_scl = (2.0 / u_res.y) * u_fov_tan;
+  float x = floor(gl_FragCoord.x);
+  float y = (u_res.y - 1.0) - floor(gl_FragCoord.y);
+  vec2 ndc = vec2(x - half_wh.x, half_wh.y - y) * px_scl;
+  vec3 d_new = u_new_fwd + u_new_rgt * ndc.x + u_new_up * ndc.y;
+  vec3 target = u_delta_pos + normalize(d_new) * u_focus_d;
+  float z_old = dot(target, u_old_fwd);
+  float inv_z = 1.0 / max(z_old, 0.05);
+  vec2 old_res = vec2(textureSize(u_tex, 0));
+  vec2 old_half = old_res * 0.5;
+  float old_inv_scl = old_half.y / u_fov_tan;
+  float old_x = (dot(target, u_old_rgt) * inv_z) * old_inv_scl + old_half.x;
+  float old_y = old_half.y - (dot(target, u_old_up) * inv_z) * old_inv_scl;
+  vec2 uv = clamp(vec2((old_x + 0.5) / old_res.x, ((old_res.y - 1.0) - old_y + 0.5) / old_res.y), vec2(0.0005), vec2(0.9995));
+  vec3 col = texture(u_tex, uv).rgb;
+  if (u_sharp > 0.01) {
+    vec2 tx = 1.0 / old_res;
+    vec3 n = texture(u_tex, clamp(uv + vec2(0.0, tx.y), vec2(0.0005), vec2(0.9995))).rgb;
+    vec3 s = texture(u_tex, clamp(uv - vec2(0.0, tx.y), vec2(0.0005), vec2(0.9995))).rgb;
+    vec3 e = texture(u_tex, clamp(uv + vec2(tx.x, 0.0), vec2(0.0005), vec2(0.9995))).rgb;
+    vec3 w = texture(u_tex, clamp(uv - vec2(tx.x, 0.0), vec2(0.0005), vec2(0.9995))).rgb;
+    vec3 mn = min(col, min(min(n, s), min(e, w)));
+    vec3 mx = max(col, max(max(n, s), max(e, w)));
+    col = clamp(col + (col - (n + s + e + w) * 0.25) * u_sharp, mn, mx);
+  }
+  fragColor = vec4(col, 1.0);
+}`;
+
+function compileTimewarpProgram(gl) {
+  const entry = compileGpuProgram(gl, TIMEWARP_FS);
+  if (!entry) return null;
+  const p = entry.prog;
+  return {
+    prog: p,
+    uTex: gl.getUniformLocation(p, 'u_tex'),
+    uRes: gl.getUniformLocation(p, 'u_res'),
+    uFovTan: gl.getUniformLocation(p, 'u_fov_tan'),
+    uOldFwd: gl.getUniformLocation(p, 'u_old_fwd'),
+    uOldRgt: gl.getUniformLocation(p, 'u_old_rgt'),
+    uOldUp: gl.getUniformLocation(p, 'u_old_up'),
+    uNewFwd: gl.getUniformLocation(p, 'u_new_fwd'),
+    uNewRgt: gl.getUniformLocation(p, 'u_new_rgt'),
+    uNewUp: gl.getUniformLocation(p, 'u_new_up'),
+    uDeltaPos: gl.getUniformLocation(p, 'u_delta_pos'),
+    uFocusD: gl.getUniformLocation(p, 'u_focus_d'),
+    uSharp: gl.getUniformLocation(p, 'u_sharp'),
+  };
+}
+
+function buildCamPose(ex, ey, ez, fx, fy, fz) {
+  const fl = Math.hypot(fx, fy, fz) || 1.0;
+  fx /= fl; fy /= fl; fz /= fl;
+  let rx = -fz, rz = fx;
+  const rl = Math.hypot(rx, rz);
+  if (rl < 1e-4) { rx = 1.0; rz = 0.0; } else { rx /= rl; rz /= rl; }
+  const ux = -rz * fy, uy = rz * fx - rx * fz, uz = rx * fy;
+  const focusD = Math.min(14.0, Math.max(1.8, Math.hypot(ex, ey - 1.0, ez)));
+  return { ex, ey, ez, fx, fy, fz, rx, ry: 0.0, rz, ux, uy, uz, focusD };
+}
+
 export function wathCrc32(bytes) {
   let crc = 0xFFFFFFFF;
   for (let i = 0; i < bytes.length; i++) {
@@ -207,9 +287,23 @@ export async function loadWath(url) {
             curStage.justCompiled = true;
           }
           if (!entry) return -1n;
-          if (curStage.cvGl.width !== w || curStage.cvGl.height !== h) {
-            curStage.cvGl.width = w;
-            curStage.cvGl.height = h;
+          const rt = curStage.renderTarget;
+          const outW = w, outH = h;
+          let rw = w, rh = h;
+          if (rt && id === 0x98) {
+            rw = rt.rw; rh = rt.rh;
+            if (curStage.cvGl.width !== outW || curStage.cvGl.height !== outH) {
+              curStage.cvGl.width = outW;
+              curStage.cvGl.height = outH;
+            }
+            gl.bindFramebuffer(gl.FRAMEBUFFER, rt.fbo);
+            gl.viewport(0, 0, rw, rh);
+          } else {
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            if (curStage.cvGl.width !== w || curStage.cvGl.height !== h) {
+              curStage.cvGl.width = w;
+              curStage.cvGl.height = h;
+            }
             gl.viewport(0, 0, w, h);
           }
           if (curStage.cvGl.style.display !== 'block') curStage.cvGl.style.display = 'block';
@@ -218,8 +312,8 @@ export async function loadWath(url) {
             gl.useProgram(entry.prog);
             curStage.curProg = entry.prog;
           }
-          if (entry.lastW !== w) { if (entry.uW) gl.uniform1i(entry.uW, w); entry.lastW = w; }
-          if (entry.lastH !== h) { if (entry.uH) gl.uniform1i(entry.uH, h); entry.lastH = h; }
+          if (entry.lastW !== rw) { if (entry.uW) gl.uniform1i(entry.uW, rw); entry.lastW = rw; }
+          if (entry.lastH !== rh) { if (entry.uH) gl.uniform1i(entry.uH, rh); entry.lastH = rh; }
           if (id === 0x98) {
             const ioPtr = Number(r3) >>> 0;
             if (entry.uIo && ioPtr + 1024 <= memBuf.byteLength) {
@@ -238,11 +332,18 @@ export async function loadWath(url) {
             curStage.lastBackend = 'gpu';
           }
           // Mobile TBDR (Adreno/Mali/Apple Metal) zero-DRAM-load hint before fullscreen overwrite
-          if (curStage.invColor) gl.invalidateFramebuffer(gl.FRAMEBUFFER, curStage.invColor);
+          if (rt && id === 0x98) {
+            if (curStage.invColorAtt) gl.invalidateFramebuffer(gl.FRAMEBUFFER, curStage.invColorAtt);
+          } else if (curStage.invColor) {
+            gl.invalidateFramebuffer(gl.FRAMEBUFFER, curStage.invColor);
+          }
           // Zero-sync fullscreen triangle draw (no timer/IPC polling, no redundant clear)
           gl.drawArrays(gl.TRIANGLES, 0, 3);
-          curStage.lastW = w;
-          curStage.lastH = h;
+          if (rt && id === 0x98) gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          curStage.lastW = outW;
+          curStage.lastH = outH;
+          curStage.lastRenderW = rw;
+          curStage.lastRenderH = rh;
           return 0n;
         }
         // SYS_FB_BLIT (0x7D): R0=fb_id, R1=rgba_ptr, R2=w, R3=h -> 0
@@ -357,6 +458,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     res: isSmallMobile ? '1' : '2', // 720p default on mobile phones (60 FPS + low heat), 1080p on desktop
     userPickedRes: false,
     backend: '1',  // default: GPU WebGL2 (.athbin -> GLSL ES 3.00), auto-falls back to CPU Wasm if unavailable
+    lowLatency: true, // WebGL2 Reflex fenceSync zero-queue + raw pointer + 3D Projective Timewarp
     touchPad: isCoarsePointer,
     theme: (() => { try { return localStorage.getItem('ath_theme') || 'auto'; } catch (_) { return 'auto'; } })(),
     hashInput: 'Atherium v0.27.0',
@@ -378,6 +480,15 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       if (activeStage.cleanupKeys) activeStage.cleanupKeys();
       const gl = activeStage.gl;
       if (gl) {
+        if (activeStage.tw) {
+          const tw = activeStage.tw;
+          if (tw.sync) gl.deleteSync(tw.sync);
+          if (tw.prog) gl.deleteProgram(tw.prog.prog);
+          for (let i = 0; i < 2; i++) {
+            if (tw.fbo[i]) gl.deleteFramebuffer(tw.fbo[i]);
+            if (tw.tex[i]) gl.deleteTexture(tw.tex[i]);
+          }
+        }
         if (activeStage.vao) gl.deleteVertexArray(activeStage.vao);
         for (const e of activeStage.glPrograms.values()) {
           if (e && e.prog) gl.deleteProgram(e.prog);
@@ -397,6 +508,17 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       activeStage.cpuMsSum = 0;
       activeStage.dtCount = 0;
       activeStage.prevT = 0;
+      if (activeStage.tw) {
+        const tw = activeStage.tw;
+        if (tw.sync && activeStage.gl) { try { activeStage.gl.deleteSync(tw.sync); } catch (_) {} tw.sync = null; }
+        tw.hasValid = false;
+        tw.pendingIdx = -1;
+        tw.motionScale = 1.0;
+        tw.missedCount = 0;
+        tw.fastCount = 0;
+        tw.active = false;
+        tw.warpedFrames = 0;
+      }
     }
   }
 
@@ -409,8 +531,12 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     });
     root.querySelectorAll('[data-wath-backend]').forEach((b) => {
       b.classList.toggle('active', b.getAttribute('data-wath-backend') === state.backend);
-    });    root.querySelectorAll('[data-wath-action="toggle-anim"]').forEach((b) => {
+    });
+    root.querySelectorAll('[data-wath-action="toggle-anim"]').forEach((b) => {
       b.classList.toggle('active', cam.animate);
+    });
+    root.querySelectorAll('[data-wath-action="toggle-ll"]').forEach((b) => {
+      b.classList.toggle('active', state.lowLatency);
     });
     root.querySelectorAll('[data-wath-action="toggle-pad"]').forEach((b) => {
       b.classList.toggle('active', state.touchPad);
@@ -476,11 +602,21 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const stage = {
       ctx2d, cv2d, gl, cvGl, vao, maxDim, contextLost: false,
       invColor: (gl && typeof gl.invalidateFramebuffer === 'function') ? [gl.COLOR] : null,
+      invColorAtt: (gl && typeof gl.invalidateFramebuffer === 'function') ? [gl.COLOR_ATTACHMENT0] : null,
+      renderTarget: null,
+      tw: {
+        prog: null,
+        fbo: [null, null], tex: [null, null], twW: [0, 0], twH: [0, 0],
+        pose: [null, null], readIdx: 0, pendingIdx: -1, hasValid: false,
+        sync: null, syncSubmitT: 0, estGpuMs: 8.0,
+        missedThisFrame: 0, missedCount: 0, fastCount: 0,
+        motionScale: 1.0, active: false, warpedFrames: 0,
+      },
       glPrograms: new Map(), curProg: null,
       ioBuf: null, ioPtr: -1, ioView: null,
       cpuMsSum: 0, dtBuf: new Float64Array(256), dtSort: new Float64Array(256), dtCount: 0, prevT: 0,
       justCompiled: false,
-      lastBackend: gl ? 'athre-gpu' : 'cpu', lastW: 0, lastH: 0
+      lastBackend: gl ? 'athre-gpu' : 'cpu', lastW: 0, lastH: 0, lastRenderW: 0, lastRenderH: 0
     };
     activeStage = stage;
 
@@ -620,6 +756,11 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         stage.glPrograms.clear();
         stage.curProg = null;
         stage.vao = null;
+        if (stage.tw) {
+          stage.tw.prog = null; stage.tw.fbo = [null, null]; stage.tw.tex = [null, null];
+          stage.tw.twW = [0, 0]; stage.tw.twH = [0, 0]; stage.tw.sync = null;
+          stage.tw.hasValid = false; stage.tw.pendingIdx = -1; stage.tw.active = false;
+        }
         if (fpsEl) fpsEl.textContent = 'WebGL2 context paused (restoring on return)...';
       };
       onCtxRestored = () => {
@@ -681,6 +822,9 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       keys.clear();
     };
 
+    // Raw sub-millisecond input & velocity state for zero-overshoot predictive lookahead + Timewarp
+    const inputState = { dragging: false, lastInputT: 0, lastRawT: 0, velYaw: 0, velPitch: 0, lastMoveTs: 0 };
+
     const bindCanvasPointer = (cv) => {
       if (!cv) return;
       const ptrs = new Map();
@@ -692,8 +836,13 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       cv.addEventListener('pointerdown', (e) => {
         if (state.demo !== '0') return;
         try { cv.setPointerCapture(e.pointerId); } catch (_) {}
+        const now = performance.now();
         ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
         cv.classList.add('dragging');
+        inputState.dragging = true;
+        inputState.lastInputT = now;
+        inputState.lastMoveTs = e.timeStamp || now;
+        inputState.velYaw = 0; inputState.velPitch = 0;
         takeControl();
         if (ptrs.size === 2) {
           const [p, q] = [...ptrs.values()];
@@ -701,26 +850,62 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         }
         e.preventDefault();
       });
-      cv.addEventListener('pointermove', (e) => {
+      const applyMoveSample = (e, isRaw) => {
         const p = ptrs.get(e.pointerId);
         if (!p) return;
-        const dx = e.clientX - p.x, dy = e.clientY - p.y;
-        p.x = e.clientX; p.y = e.clientY;
+        const now = performance.now();
+        if (isRaw) {
+          inputState.lastRawT = now;
+        } else if (now - inputState.lastRawT < 40) {
+          // pointerrawupdate already delivered raw sub-frame hardware deltas
+          return;
+        }
+        const samples = (typeof e.getCoalescedEvents === 'function') ? e.getCoalescedEvents() : null;
+        const list = (samples && samples.length > 0) ? samples : [e];
+        let totDx = 0, totDy = 0, lastTs = e.timeStamp || now;
+        for (let i = 0; i < list.length; i++) {
+          const ev = list[i];
+          totDx += ev.clientX - p.x;
+          totDy += ev.clientY - p.y;
+          p.x = ev.clientX;
+          p.y = ev.clientY;
+          if (ev.timeStamp) lastTs = ev.timeStamp;
+        }
         if (ptrs.size === 1) {
-          cam.yaw -= dx * 0.0052;
-          cam.pitch = clamp(cam.pitch - dy * 0.0046, -1.45, 1.45);
+          const dYaw = -totDx * 0.0052;
+          const dPitch = -totDy * 0.0046;
+          cam.yaw += dYaw;
+          cam.pitch = clamp(cam.pitch + dPitch, -1.45, 1.45);
+          const dtM = clamp((lastTs - inputState.lastMoveTs) * 0.001, 0.001, 0.04);
+          inputState.lastMoveTs = lastTs;
+          const instVy = dYaw / dtM;
+          const instVp = dPitch / dtM;
+          // Zero-overshoot velocity filter: snap to 0 immediately on sign reversal
+          inputState.velYaw = (instVy * inputState.velYaw < 0) ? instVy * 0.35 : (inputState.velYaw * 0.55 + instVy * 0.45);
+          inputState.velPitch = (instVp * inputState.velPitch < 0) ? instVp * 0.35 : (inputState.velPitch * 0.55 + instVp * 0.45);
+          inputState.lastInputT = now;
         } else if (ptrs.size === 2) {
           const [a, b] = [...ptrs.values()];
           const d = Math.hypot(a.x - b.x, a.y - b.y);
           if (pinchD > 0 && d > 0) dolly((d - pinchD) * 0.025);
           pinchD = d;
+          inputState.lastInputT = now;
         }
-        e.preventDefault();
-      });
+        if (!isRaw) e.preventDefault();
+      };
+      if ('onpointerrawupdate' in window) {
+        cv.addEventListener('pointerrawupdate', (e) => applyMoveSample(e, true));
+      }
+      cv.addEventListener('pointermove', (e) => applyMoveSample(e, false));
       const endPtr = (e) => {
         ptrs.delete(e.pointerId);
         pinchD = 0;
-        if (ptrs.size === 0) cv.classList.remove('dragging');
+        if (ptrs.size === 0) {
+          cv.classList.remove('dragging');
+          inputState.dragging = false;
+          inputState.velYaw = 0;
+          inputState.velPitch = 0;
+        }
       };
       cv.addEventListener('pointerup', endPtr);
       cv.addEventListener('pointercancel', endPtr);
@@ -729,6 +914,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         e.preventDefault();
         takeControl();
         dolly(-e.deltaY * 0.0055);
+        inputState.lastInputT = performance.now();
       }, { passive: false });
       cv.addEventListener('dblclick', returnAuto);
       cv.addEventListener('pointerup', (e) => {
@@ -741,6 +927,86 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     bindCanvasPointer(cvGl);
     bindCanvasPointer(cv2d);
 
+    // --- 3D Projective Timewarp FBO & Presentation Helpers (WebGL2 Reflex + Timewarp) ---
+    const FOV_TAN_3D = Math.tan((54.0 * Math.PI) / 360.0);
+    const getTargetRes = () => {
+      let w = (state.res === '3') ? 3840 : (state.res === '2') ? 1920 : (state.res === '1') ? 1280 : 320;
+      let h = (state.res === '3') ? 2160 : (state.res === '2') ? 1080 : (state.res === '1') ? 720  : 180;
+      if (stage.maxDim && (w > stage.maxDim || h > stage.maxDim)) {
+        const sc = stage.maxDim / Math.max(w, h);
+        w = Math.max(16, (Math.floor(w * sc) & ~1));
+        h = Math.max(16, (Math.floor(h * sc) & ~1));
+      }
+      return { w, h };
+    };
+    const ensureTimewarpSlot = (idx, rw, rh) => {
+      const g = stage.gl, tw = stage.tw;
+      if (!g) return false;
+      if (!tw.prog) tw.prog = compileTimewarpProgram(g);
+      if (!tw.prog) return false;
+      if (!tw.tex[idx] || tw.twW[idx] !== rw || tw.twH[idx] !== rh) {
+        if (tw.tex[idx]) g.deleteTexture(tw.tex[idx]);
+        if (tw.fbo[idx]) g.deleteFramebuffer(tw.fbo[idx]);
+        const tex = g.createTexture();
+        g.bindTexture(g.TEXTURE_2D, tex);
+        g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, g.LINEAR);
+        g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MAG_FILTER, g.LINEAR);
+        g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_S, g.CLAMP_TO_EDGE);
+        g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_T, g.CLAMP_TO_EDGE);
+        g.texImage2D(g.TEXTURE_2D, 0, g.RGBA8, rw, rh, 0, g.RGBA, g.UNSIGNED_BYTE, null);
+        const fbo = g.createFramebuffer();
+        g.bindFramebuffer(g.FRAMEBUFFER, fbo);
+        g.framebufferTexture2D(g.FRAMEBUFFER, g.COLOR_ATTACHMENT0, g.TEXTURE_2D, tex, 0);
+        g.bindFramebuffer(g.FRAMEBUFFER, null);
+        tw.tex[idx] = tex;
+        tw.fbo[idx] = fbo;
+        tw.twW[idx] = rw;
+        tw.twH[idx] = rh;
+      }
+      return true;
+    };
+    const presentTimewarp = (texIdx, oldPose, newPose, outW, outH, sharp) => {
+      const g = stage.gl, tw = stage.tw;
+      if (!g || !tw.prog || !tw.tex[texIdx] || !oldPose || !newPose) return;
+      const tp = tw.prog;
+      if (stage.cvGl.width !== outW || stage.cvGl.height !== outH) {
+        stage.cvGl.width = outW;
+        stage.cvGl.height = outH;
+      }
+      g.bindFramebuffer(g.FRAMEBUFFER, null);
+      g.viewport(0, 0, outW, outH);
+      if (stage.invColor) g.invalidateFramebuffer(g.FRAMEBUFFER, stage.invColor);
+      if (stage.curProg !== tp.prog) { g.useProgram(tp.prog); stage.curProg = tp.prog; }
+      g.activeTexture(g.TEXTURE0);
+      g.bindTexture(g.TEXTURE_2D, tw.tex[texIdx]);
+      g.uniform1i(tp.uTex, 0);
+      g.uniform2f(tp.uRes, outW, outH);
+      g.uniform1f(tp.uFovTan, FOV_TAN_3D);
+      g.uniform3f(tp.uOldFwd, oldPose.fx, oldPose.fy, oldPose.fz);
+      g.uniform3f(tp.uOldRgt, oldPose.rx, oldPose.ry, oldPose.rz);
+      g.uniform3f(tp.uOldUp,  oldPose.ux, oldPose.uy, oldPose.uz);
+      g.uniform3f(tp.uNewFwd, newPose.fx, newPose.fy, newPose.fz);
+      g.uniform3f(tp.uNewRgt, newPose.rx, newPose.ry, newPose.rz);
+      g.uniform3f(tp.uNewUp,  newPose.ux, newPose.uy, newPose.uz);
+      g.uniform3f(tp.uDeltaPos, newPose.ex - oldPose.ex, newPose.ey - oldPose.ey, newPose.ez - oldPose.ez);
+      g.uniform1f(tp.uFocusD, oldPose.focusD);
+      g.uniform1f(tp.uSharp, sharp);
+      g.drawArrays(g.TRIANGLES, 0, 3);
+      stage.lastW = outW;
+      stage.lastH = outH;
+    };
+    const getPoseFor = (tickVal, exVal, eyVal, ezVal, yawVal, pitchVal) => {
+      if (cam.mode === 1) {
+        const cp = Math.cos(pitchVal);
+        return buildCamPose(exVal, eyVal, ezVal, Math.sin(yawVal) * cp, Math.sin(pitchVal), Math.cos(yawVal) * cp);
+      }
+      const t = tickVal * 0.025;
+      const ex = Math.sin(t * 0.42) * 7.8;
+      const ey = 2.65 + Math.sin(t * 0.35) * 0.55;
+      const ez = Math.cos(t * 0.42) * 7.8;
+      return buildCamPose(ex, ey, ez, -ex, 1.05 - ey, -ez);
+    };
+
     let lastSceneTick = -1, lastCamMode = -1;
     let lastEx = 1e9, lastEy = 1e9, lastEz = 1e9, lastYawM = 1e9, lastPitchM = 1e9;
     let lastRafT = 0;
@@ -751,8 +1017,11 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       const t0 = performance.now();
       const dtSec = lastRafT ? Math.min(0.05, Math.max(0.001, (rafTs - lastRafT) * 0.001)) : (1 / 60);
       lastRafT = rafTs;
+      const isFlyInput = (state.demo === '0' && cam.mode === 1 && (keys.size > 0 || touchMove.x || touchMove.y || touchMove.up || touchMove.down));
+      let flyVx = 0, flyVy = 0, flyVz = 0;
       // Frame-rate-independent WASD + dual-thumb Touch Pad fly motion
-      if (state.demo === '0' && cam.mode === 1 && (keys.size > 0 || touchMove.x || touchMove.y || touchMove.up || touchMove.down)) {
+      if (isFlyInput) {
+        inputState.lastInputT = t0;
         const fwdIn = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0) + touchMove.y;
         const strIn = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0) + touchMove.x;
         const upIn  = (keys.has('Space') || keys.has('KeyE') ? 1 : 0) - (keys.has('ShiftLeft') || keys.has('ShiftRight') || keys.has('KeyQ') || keys.has('KeyC') ? 1 : 0) + (touchMove.up - touchMove.down);
@@ -766,36 +1035,174 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
           const ml = Math.hypot(mx, my, mz);
           if (ml > 1e-4) {
             const mag = Math.min(1.0, ml);
-            const sp = (5.4 * mag * dtSec) / ml;
-            cam.ex += mx * sp;
-            cam.ey = clamp(cam.ey + my * sp, 0.24, 18.0);
-            cam.ez += mz * sp;
+            const speed = (5.4 * mag) / ml;
+            flyVx = mx * speed;
+            flyVy = my * speed;
+            flyVz = mz * speed;
+            cam.ex += flyVx * dtSec;
+            cam.ey = clamp(cam.ey + flyVy * dtSec, 0.24, 18.0);
+            cam.ez += flyVz * dtSec;
           }
         }
       }
+      const isInteracting = isFlyInput || inputState.dragging || (t0 - inputState.lastInputT < 110);
+      if (t0 - inputState.lastInputT > 32) {
+        inputState.velYaw *= 0.4;
+        inputState.velPitch *= 0.4;
+        if (Math.abs(inputState.velYaw) < 0.01) inputState.velYaw = 0;
+        if (Math.abs(inputState.velPitch) < 0.01) inputState.velPitch = 0;
+      }
+
+      // Bounded zero-overshoot predictive lookahead (rotation + linear flight; never mutates resting cam)
+      let renderEx = cam.ex, renderEy = cam.ey, renderEz = cam.ez;
+      let renderYaw = cam.yaw, renderPitch = cam.pitch;
+      if (state.lowLatency && state.demo === '0' && cam.mode === 1) {
+        const leadSec = clamp(stage.tw.estGpuMs * 0.00045, 0.003, 0.010);
+        if (inputState.dragging && (t0 - inputState.lastInputT < 32)) {
+          renderYaw = cam.yaw + clamp(inputState.velYaw * leadSec, -0.055, 0.055);
+          renderPitch = clamp(cam.pitch + clamp(inputState.velPitch * leadSec, -0.045, 0.045), -1.45, 1.45);
+        }
+        if (isFlyInput && (flyVx || flyVy || flyVz)) {
+          renderEx = cam.ex + flyVx * leadSec;
+          renderEy = clamp(cam.ey + flyVy * leadSec, 0.24, 18.0);
+          renderEz = cam.ez + flyVz * leadSec;
+        }
+      }
+
       frameArgs[1] = state.demo;
       const isPaused3d = (state.demo === '0' && cam.mode === 1 && !cam.animate);
       if (!isPaused3d) frameTick += dtSec * 60.0;
-      const sceneTickM = Math.round((isPaused3d ? cam.frozenTick : frameTick) * 1000);
+      const activeTick = isPaused3d ? cam.frozenTick : frameTick;
+      const sceneTickM = Math.round(activeTick * 1000);
       if (sceneTickM !== lastSceneTick) { lastSceneTick = sceneTickM; frameArgs[2] = String(sceneTickM); }
       frameArgs[3] = state.res;
       frameArgs[4] = state.backend;
       const cm = cam.mode ? 1 : 0;
       if (cm !== lastCamMode) { lastCamMode = cm; frameArgs[5] = cm ? '1' : '0'; }
       if (cm) {
-        const ex = Math.round(cam.ex * 10000);
-        const ey = Math.round(cam.ey * 10000);
-        const ez = Math.round(cam.ez * 10000);
-        const ym = Math.round(cam.yaw * 100000);
-        const pm = Math.round(cam.pitch * 100000);
+        const ex = Math.round(renderEx * 10000);
+        const ey = Math.round(renderEy * 10000);
+        const ez = Math.round(renderEz * 10000);
+        const ym = Math.round(renderYaw * 100000);
+        const pm = Math.round(renderPitch * 100000);
         if (ex !== lastEx)     { lastEx = ex;         frameArgs[6]  = String(ex); }
         if (ey !== lastEy)     { lastEy = ey;         frameArgs[7]  = String(ey); }
         if (ez !== lastEz)     { lastEz = ez;         frameArgs[8]  = String(ez); }
         if (ym !== lastYawM)   { lastYawM = ym;       frameArgs[9]  = String(ym); }
         if (pm !== lastPitchM) { lastPitchM = pm;     frameArgs[10] = String(pm); }
       }
+
+      const useReflex3D = (state.lowLatency && state.demo === '0' && state.backend === '1' && stage.gl && !stage.contextLost && typeof stage.gl.fenceSync === 'function');
+      const tw = stage.tw;
       stage.justCompiled = false;
-      app.invokeFrame(frameArgs, stage);
+      stage.renderTarget = null;
+
+      if (useReflex3D) {
+        const g = stage.gl;
+        const { w: outW, h: outH } = getTargetRes();
+        const curPose = getPoseFor(activeTick, renderEx, renderEy, renderEz, renderYaw, renderPitch);
+        // 1. Non-blocking WebGL2 Reflex fenceSync check (prevents 2-3 frame GPU queue buildup!)
+        let gpuReady = true;
+        if (tw.sync) {
+          const stSync = g.getSyncParameter(tw.sync, g.SYNC_STATUS);
+          if (stSync === g.SIGNALED) {
+            const elapsed = t0 - tw.syncSubmitT;
+            g.deleteSync(tw.sync);
+            tw.sync = null;
+            if (tw.pendingIdx >= 0) {
+              tw.readIdx = tw.pendingIdx;
+              tw.pendingIdx = -1;
+              tw.hasValid = true;
+            }
+            if (tw.missedThisFrame === 0) {
+              tw.fastCount++;
+              tw.missedCount = Math.max(0, tw.missedCount - 1);
+              tw.estGpuMs = tw.estGpuMs * 0.85 + Math.min(elapsed, 14.0) * 0.15;
+            }
+            tw.missedThisFrame = 0;
+          } else {
+            gpuReady = false;
+            tw.missedThisFrame++;
+            tw.missedCount++;
+            tw.fastCount = 0;
+            tw.estGpuMs = Math.min(50.0, tw.estGpuMs * 0.72 + (t0 - tw.syncSubmitT + 8.0) * 0.28);
+          }
+        }
+
+        // 2. Closed-loop 60 Hz motion pacing (1.0x native whenever GPU < 16ms; adapts only if GPU misses 60 Hz!)
+        if (!isInteracting) {
+          tw.motionScale = 1.0;
+          if (tw.active && tw.fastCount >= 30 && tw.missedCount === 0) {
+            tw.active = false;
+            tw.hasValid = false;
+            tw.pendingIdx = -1;
+          }
+        } else if (!gpuReady) {
+          tw.active = true;
+          if (tw.missedCount >= 1) tw.motionScale = Math.max(0.56, tw.motionScale * 0.86);
+        } else if (tw.fastCount >= 24 && tw.motionScale < 1.0) {
+          tw.motionScale = Math.min(1.0, tw.motionScale + 0.06);
+        }
+
+        if (!gpuReady) {
+          // GPU still busy finishing previous frame: DO NOT queue another stale raytrace!
+          // Reproject the latest completed frame at 60/120 Hz with exact 3D projective Timewarp!
+          if (tw.active && tw.hasValid && tw.tex[tw.readIdx]) {
+            const sharp = (tw.twW[tw.readIdx] < outW) ? 0.30 : 0.0;
+            presentTimewarp(tw.readIdx, tw.pose[tw.readIdx], curPose, outW, outH, sharp);
+            g.flush();
+            tw.warpedFrames++;
+          } else {
+            // Engage Timewarp for next ready frame so subsequent misses reproject smoothly
+            tw.active = true;
+          }
+        } else if (tw.active) {
+          // Ping-pong Timewarp FBO path: render fresh raytrace into writeIdx & present latest pose
+          const sc = isInteracting ? tw.motionScale : 1.0;
+          const rh = (sc >= 0.99) ? outH : Math.max(180, (Math.round(outH * sc) & ~1));
+          const rw = (sc >= 0.99) ? outW : Math.max(320, (Math.round(rh * (outW / outH)) & ~1));
+          const wIdx = tw.hasValid ? (tw.readIdx ^ 1) : 0;
+          if (ensureTimewarpSlot(wIdx, rw, rh)) {
+            stage.renderTarget = { fbo: tw.fbo[wIdx], rw, rh, outW, outH };
+            app.invokeFrame(frameArgs, stage);
+            stage.renderTarget = null;
+            tw.pose[wIdx] = curPose;
+            tw.pendingIdx = wIdx;
+            if (!tw.hasValid) {
+              // Very first Timewarp frame: present immediately
+              presentTimewarp(wIdx, curPose, curPose, outW, outH, (rw < outW) ? 0.30 : 0.0);
+              tw.readIdx = wIdx;
+              tw.hasValid = true;
+              tw.pendingIdx = -1;
+            } else {
+              // Present last completed frame warped to exact current sub-ms pose!
+              const sharp = (tw.twW[tw.readIdx] < outW) ? 0.30 : 0.0;
+              presentTimewarp(tw.readIdx, tw.pose[tw.readIdx], curPose, outW, outH, sharp);
+              tw.warpedFrames++;
+            }
+            tw.sync = g.fenceSync(g.SYNC_GPU_COMMANDS_COMPLETE, 0);
+            tw.syncSubmitT = performance.now();
+            g.flush();
+          } else {
+            tw.active = false;
+            app.invokeFrame(frameArgs, stage);
+            tw.sync = g.fenceSync(g.SYNC_GPU_COMMANDS_COMPLETE, 0);
+            tw.syncSubmitT = performance.now();
+            g.flush();
+          }
+        } else {
+          // Fast-GPU direct zero-copy swapchain path (0 FBO overhead + Reflex fenceSync + immediate flush!)
+          app.invokeFrame(frameArgs, stage);
+          tw.sync = g.fenceSync(g.SYNC_GPU_COMMANDS_COMPLETE, 0);
+          tw.syncSubmitT = performance.now();
+          g.flush();
+        }
+      } else {
+        if (tw.sync && stage.gl) { try { stage.gl.deleteSync(tw.sync); } catch (_) {} tw.sync = null; }
+        tw.active = false;
+        app.invokeFrame(frameArgs, stage);
+      }
+
       const now = performance.now();
       if (stage.justCompiled) {
         stage.prevT = now;
@@ -823,8 +1230,10 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
                      : (stage.lastW === 1920) ? '1920x1080 (1080p)'
                      : (stage.lastW === 1280) ? '1280x720 (720p)'
                      : `${stage.lastW}x${stage.lastH}`;
+        const llTag = useReflex3D ? (tw.warpedFrames > 0 ? ' · Timewarp' : ' · Reflex') : '';
+        tw.warpedFrames = 0;
         const modeTag = stage.lastBackend === 'athre-gpu'
-          ? 'ATHRE GPU (.athbin -> GLSL ES 3.00)'
+          ? `ATHRE GPU (.athbin -> GLSL ES 3.00)${llTag}`
           : stage.lastBackend === 'gpu'
           ? 'GPU WebGL2 (.athbin -> GLSL ES 3.00)'
           : 'CPU Wasm SIMD128 (fb_blit)';
@@ -842,7 +1251,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         if (fpsEl) {
           if ((window.innerWidth || 1024) < 640) {
             const shortDim = (stage.lastW === 3840) ? '4K' : (stage.lastW === 1920) ? '1080p' : (stage.lastW === 1280) ? '720p' : `${stage.lastW}x${stage.lastH}`;
-            const shortMode = stage.lastBackend === 'cpu' ? 'CPU Wasm' : 'ATHRE GPU';
+            const shortMode = stage.lastBackend === 'cpu' ? 'CPU Wasm' : `ATHRE GPU${llTag}`;
             fpsEl.textContent = `${fps} FPS · ${frameMs.toFixed(1)} ms · ${hitches} hitches · ${shortDim} · ${shortMode}`;
           } else {
             fpsEl.textContent = `${fps} FPS · ${frameMs.toFixed(1)} ms (p99 ${p99.toFixed(1)} · max ${worst.toFixed(1)} · hitches ${hitches}) · CPU ${cpuMs.toFixed(2)} ms · ${mpix} MPix/s · ${dimTag} · ${modeTag}`;
@@ -930,6 +1339,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     if (act) {
       const a = act.getAttribute('data-wath-action');
       if (a === 'toggle-anim') { cam.animate = !cam.animate; syncCanvasPills(); return; }
+      if (a === 'toggle-ll') { state.lowLatency = !state.lowLatency; syncCanvasPills(); resetFpsWindow(); return; }
       if (a === 'toggle-pad') { state.touchPad = !state.touchPad; syncCanvasPills(); return; }
       if (a === 'clear-search') { state.query = ''; render(false); return; }
       if (a === 'sieve') {
