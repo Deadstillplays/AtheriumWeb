@@ -180,6 +180,7 @@ export async function loadWath(url) {
     } catch (_) { return false; }
   }
 
+  const numDigits = new Uint8Array(24);
   function syncMemViews() {
     if (memBuf !== mem.buffer) {
       memBuf = mem.buffer;
@@ -207,11 +208,32 @@ export async function loadWath(url) {
         const dv = memDv;
         // SYS_ARG_COUNT (0x2D)
         if (id === 0x2D) return curArgs.length < 65 ? BI[curArgs.length] : BigInt(curArgs.length);
-        // SYS_ARG_GET (0x2E) — zero-allocation ASCII fast path for per-frame calls
+        // SYS_ARG_GET (0x2E) — zero-allocation integer & ASCII fast path for per-frame calls
         if (id === 0x2E) {
           const idx = Number(r0), dst = Number(r1) >>> 0, cap = Number(r2) >>> 0;
           if (idx < 0 || idx >= curArgs.length || cap === 0) return 0n;
-          const s = curArgs[idx];
+          const v = curArgs[idx];
+          if (typeof v === 'number') {
+            let x = Math.trunc(v), pos = 0;
+            if (x < 0) {
+              if (pos < cap) u8[dst + pos++] = 45;
+              x = -x;
+            }
+            if (x === 0) {
+              if (pos < cap) u8[dst + pos++] = 48;
+            } else {
+              let dn = 0;
+              while (x > 0 && dn < 24) {
+                const q = Math.floor(x / 10);
+                numDigits[dn++] = 48 + (x - q * 10);
+                x = q;
+              }
+              while (dn > 0 && pos < cap) u8[dst + pos++] = numDigits[--dn];
+            }
+            if (pos < cap) u8[dst + pos] = 0;
+            return pos < 65 ? BI[pos] : BigInt(pos);
+          }
+          const s = v;
           let n = s.length;
           let ascii = true;
           for (let i = 0; i < n; i++) {
@@ -592,7 +614,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     res: isSmallMobile ? '1' : '2', // 720p default on mobile phones (60 FPS + low heat), 1080p on desktop
     userPickedRes: false,
     backend: '1',  // default: GPU WebGL2 (.athbin -> GLSL ES 3.00), auto-falls back to CPU Wasm if unavailable
-    lowLatency: true, // WebGL2 Reflex fenceSync zero-queue + raw pointer + 3D Projective Timewarp
+    lowLatency: true, // Direct zero-copy WebGL2 Reflex + raw unadjusted Pointer Lock camera
     touchPad: isCoarsePointer,
     theme: (() => { try { return localStorage.getItem('ath_theme') || 'auto'; } catch (_) { return 'auto'; } })(),
     hashInput: 'Atherium v0.27.0',
@@ -1203,8 +1225,6 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       }
     };
 
-    let lastSceneTick = -1, lastCamMode = -1;
-    let lastEx = 1e9, lastEy = 1e9, lastEz = 1e9, lastYawM = 1e9, lastPitchM = 1e9;
     let lastRafT = 0;
 
     // Strictly monotonic, BeginMainFrame-aligned rAF loop:
@@ -1252,23 +1272,17 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       stage.justCompiled = false;
       frameArgs[1] = state.demo;
       const activeTick = isPaused3d ? cam.frozenTick : frameTick;
-      const sceneTickM = Math.round(activeTick * 1000);
-      if (sceneTickM !== lastSceneTick) { lastSceneTick = sceneTickM; frameArgs[2] = String(sceneTickM); }
+      frameArgs[2] = Math.round(activeTick * 1000);
       frameArgs[3] = state.res;
       frameArgs[4] = state.backend;
       const cm = cam.mode ? 1 : 0;
-      if (cm !== lastCamMode) { lastCamMode = cm; frameArgs[5] = cm ? '1' : '0'; }
+      frameArgs[5] = cm;
       if (cm) {
-        const ex = Math.round(cam.ex * 10000);
-        const ey = Math.round(cam.ey * 10000);
-        const ez = Math.round(cam.ez * 10000);
-        const ym = Math.round(cam.yaw * 100000);
-        const pm = Math.round(cam.pitch * 100000);
-        if (ex !== lastEx)     { lastEx = ex;         frameArgs[6]  = String(ex); }
-        if (ey !== lastEy)     { lastEy = ey;         frameArgs[7]  = String(ey); }
-        if (ez !== lastEz)     { lastEz = ez;         frameArgs[8]  = String(ez); }
-        if (ym !== lastYawM)   { lastYawM = ym;       frameArgs[9]  = String(ym); }
-        if (pm !== lastPitchM) { lastPitchM = pm;     frameArgs[10] = String(pm); }
+        frameArgs[6]  = Math.round(cam.ex * 10000);
+        frameArgs[7]  = Math.round(cam.ey * 10000);
+        frameArgs[8]  = Math.round(cam.ez * 10000);
+        frameArgs[9]  = Math.round(cam.yaw * 100000);
+        frameArgs[10] = Math.round(cam.pitch * 100000);
       }
       if (state.demo === '0' && state.backend === '1') {
         invokeTimed3D();
