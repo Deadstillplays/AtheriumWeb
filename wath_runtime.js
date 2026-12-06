@@ -911,6 +911,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const onVisChange = () => {
       if (document.hidden) {
         keys.clear(); touchMove.x = 0; touchMove.y = 0; touchMove.up = 0; touchMove.down = 0;
+        if (document.pointerLockElement) { try { document.exitPointerLock(); } catch (_) {} }
         if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
       } else {
         resetFpsWindow();
@@ -932,6 +933,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       visObs.observe(stageWrap);
     }
 
+    const ptrCleanups = [];
     stage.cleanupKeys = () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
@@ -940,21 +942,162 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       if (visObs) { visObs.disconnect(); visObs = null; }
       if (cvGl && onCtxLost) cvGl.removeEventListener('webglcontextlost', onCtxLost);
       if (cvGl && onCtxRestored) cvGl.removeEventListener('webglcontextrestored', onCtxRestored);
+      for (let i = 0; i < ptrCleanups.length; i++) ptrCleanups[i]();
+      ptrCleanups.length = 0;
+      if (document.pointerLockElement) { try { document.exitPointerLock(); } catch (_) {} }
       keys.clear();
     };
 
-    // Pure raw hardware input accumulation (pointerrawupdate + getCoalescedEvents, zero prediction overshoot!)
-    let lastRawT = 0;
+    // Instant 1:1 raw hardware camera input:
+    // - Desktop mouse hold-drag engages Pointer Lock ({ unadjustedMovement: true }) so the cursor stays
+    //   locked in place with zero OS acceleration or edge clipping, releasing right back in place on mouseup/Esc.
+    // - Seamless clientX/clientY fallback during async lock transition or Chromium's brief re-lock cooldown.
+    // - Mobile/touch keeps multi-touch drag look, 2-finger pinch dolly, and double-tap reset intact.
     const bindCanvasPointer = (cv) => {
       if (!cv) return;
       const ptrs = new Map();
       let pinchD = 0;
       let lastTap = 0;
+      let lastRawT = 0;
+      let mouseDragging = false;
+      let hasMousePos = false;
+      let lastMouseX = 0;
+      let lastMouseY = 0;
+      let wasLocked = false;
+
+      const releaseMouseDrag = () => {
+        const locked = (document.pointerLockElement === cv);
+        if (!mouseDragging && !locked) return;
+        mouseDragging = false;
+        hasMousePos = false;
+        cv.classList.remove('dragging');
+        if (locked) {
+          try { document.exitPointerLock(); } catch (_) {}
+        }
+      };
+
+      const onLockChange = () => {
+        const locked = (document.pointerLockElement === cv);
+        if (locked) {
+          wasLocked = true;
+          if (!mouseDragging) {
+            try { document.exitPointerLock(); } catch (_) {}
+            return;
+          }
+          cv.classList.add('dragging');
+        } else if (wasLocked) {
+          wasLocked = false;
+          mouseDragging = false;
+          hasMousePos = false;
+          cv.classList.remove('dragging');
+        }
+      };
+
+      const applyMouseMove = (e, isRaw) => {
+        if (e.pointerType && e.pointerType !== 'mouse') return;
+        const locked = (document.pointerLockElement === cv);
+        if (!locked && !mouseDragging) return;
+        if (e.isTrusted && mouseDragging && typeof e.buttons === 'number' && (e.buttons & 1) === 0) {
+          releaseMouseDrag();
+          return;
+        }
+        const now = performance.now();
+        if (!isRaw && now - lastRawT < 100) return;
+        const samples = (typeof e.getCoalescedEvents === 'function') ? e.getCoalescedEvents() : null;
+        const list = (samples && samples.length > 0) ? samples : [e];
+        let totDx = 0, totDy = 0;
+        if (locked) {
+          for (let i = 0; i < list.length; i++) {
+            const ev = list[i];
+            const mx = ev.movementX || 0;
+            const my = ev.movementY || 0;
+            // Guard Chromium/XWayland single-frame synthetic warp spike on Pointer Lock engage
+            if (Math.abs(mx) > 350 || Math.abs(my) > 350) continue;
+            totDx += mx;
+            totDy += my;
+          }
+        } else {
+          for (let i = 0; i < list.length; i++) {
+            const ev = list[i];
+            if (!hasMousePos) {
+              lastMouseX = ev.clientX;
+              lastMouseY = ev.clientY;
+              hasMousePos = true;
+              continue;
+            }
+            totDx += ev.clientX - lastMouseX;
+            totDy += ev.clientY - lastMouseY;
+            lastMouseX = ev.clientX;
+            lastMouseY = ev.clientY;
+          }
+        }
+        if (isRaw && (totDx !== 0 || totDy !== 0)) lastRawT = now;
+        if (totDx !== 0 || totDy !== 0) {
+          cam.yaw -= totDx * 0.0056;
+          cam.pitch = clamp(cam.pitch - totDy * 0.0050, -1.45, 1.45);
+        }
+        if (!isRaw) e.preventDefault();
+      };
+
+      const onDocRaw = (e) => applyMouseMove(e, true);
+      const onDocMove = (e) => applyMouseMove(e, false);
+      const onWinMouseUp = (e) => { if (e.button === 0) releaseMouseDrag(); };
+      const onWinBlur = () => { releaseMouseDrag(); };
+
+      document.addEventListener('pointerlockchange', onLockChange);
+      if ('onpointerrawupdate' in window) {
+        document.addEventListener('pointerrawupdate', onDocRaw);
+      }
+      document.addEventListener('pointermove', onDocMove);
+      window.addEventListener('mouseup', onWinMouseUp);
+      window.addEventListener('blur', onWinBlur);
+      ptrCleanups.push(() => {
+        releaseMouseDrag();
+        document.removeEventListener('pointerlockchange', onLockChange);
+        if ('onpointerrawupdate' in window) {
+          document.removeEventListener('pointerrawupdate', onDocRaw);
+        }
+        document.removeEventListener('pointermove', onDocMove);
+        window.removeEventListener('mouseup', onWinMouseUp);
+        window.removeEventListener('blur', onWinBlur);
+      });
+
       const blockGesture = (e) => { if (state.demo === '0') e.preventDefault(); };
       cv.addEventListener('gesturestart', blockGesture, { passive: false });
       cv.addEventListener('gesturechange', blockGesture, { passive: false });
       cv.addEventListener('pointerdown', (e) => {
         if (state.demo !== '0') return;
+        if (e.pointerType === 'mouse') {
+          if (e.button !== 0) return;
+          mouseDragging = true;
+          lastMouseX = e.clientX;
+          lastMouseY = e.clientY;
+          hasMousePos = true;
+          cv.classList.add('dragging');
+          takeControl();
+          // Skip Pointer Lock on double-click so dblclick reset stays instant and avoids lock cooldown
+          if (e.detail <= 1 && typeof cv.requestPointerLock === 'function' && document.pointerLockElement !== cv) {
+            try {
+              const p = cv.requestPointerLock({ unadjustedMovement: true });
+              if (p && typeof p.catch === 'function') {
+                p.catch(() => {
+                  if (!mouseDragging || document.pointerLockElement === cv) return;
+                  try {
+                    const p2 = cv.requestPointerLock();
+                    if (p2 && typeof p2.catch === 'function') p2.catch(() => {});
+                  } catch (_) {}
+                });
+              }
+            } catch (_) {
+              try {
+                const p2 = cv.requestPointerLock();
+                if (p2 && typeof p2.catch === 'function') p2.catch(() => {});
+              } catch (_2) {}
+            }
+          }
+          e.preventDefault();
+          return;
+        }
         try { cv.setPointerCapture(e.pointerId); } catch (_) {}
         ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
         cv.classList.add('dragging');
@@ -965,15 +1108,10 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         }
         e.preventDefault();
       });
-      const applyMoveSample = (e, isRaw) => {
+      const applyTouchMove = (e) => {
+        if (e.pointerType === 'mouse') return;
         const p = ptrs.get(e.pointerId);
         if (!p) return;
-        const now = performance.now();
-        if (isRaw) {
-          lastRawT = now;
-        } else if (now - lastRawT < 40) {
-          return;
-        }
         const samples = (typeof e.getCoalescedEvents === 'function') ? e.getCoalescedEvents() : null;
         const list = (samples && samples.length > 0) ? samples : [e];
         let totDx = 0, totDy = 0;
@@ -985,24 +1123,25 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
           p.y = ev.clientY;
         }
         if (ptrs.size === 1) {
-          cam.yaw -= totDx * 0.0052;
-          cam.pitch = clamp(cam.pitch - totDy * 0.0046, -1.45, 1.45);
+          cam.yaw -= totDx * 0.0056;
+          cam.pitch = clamp(cam.pitch - totDy * 0.0050, -1.45, 1.45);
         } else if (ptrs.size === 2) {
           const [a, b] = [...ptrs.values()];
           const d = Math.hypot(a.x - b.x, a.y - b.y);
           if (pinchD > 0 && d > 0) dolly((d - pinchD) * 0.025);
           pinchD = d;
         }
-        if (!isRaw) e.preventDefault();
+        e.preventDefault();
       };
-      if ('onpointerrawupdate' in window) {
-        cv.addEventListener('pointerrawupdate', (e) => applyMoveSample(e, true));
-      }
-      cv.addEventListener('pointermove', (e) => applyMoveSample(e, false));
+      cv.addEventListener('pointermove', applyTouchMove);
       const endPtr = (e) => {
+        if (e.pointerType === 'mouse') {
+          if (e.type === 'pointerup' && e.button === 0) releaseMouseDrag();
+          return;
+        }
         ptrs.delete(e.pointerId);
         pinchD = 0;
-        if (ptrs.size === 0) cv.classList.remove('dragging');
+        if (ptrs.size === 0 && !mouseDragging) cv.classList.remove('dragging');
       };
       cv.addEventListener('pointerup', endPtr);
       cv.addEventListener('pointercancel', endPtr);
@@ -1012,7 +1151,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         takeControl();
         dolly(-e.deltaY * 0.0055);
       }, { passive: false });
-      cv.addEventListener('dblclick', returnAuto);
+      cv.addEventListener('dblclick', () => { releaseMouseDrag(); returnAuto(); });
       cv.addEventListener('pointerup', (e) => {
         if (e.pointerType !== 'touch') return;
         const now = performance.now();

@@ -267,7 +267,7 @@ fn render_wath_live(demo_id: int, meta_p: int, meta_l: int) {
     print("      <button type=\"button\" class=\"cat-pill active\" data-wath-backend=\"1\">GPU (.athbin&rarr;GLSL)</button>\n");
     print("      <button type=\"button\" class=\"cat-pill\" data-wath-backend=\"0\">CPU (Wasm SIMD128)</button>\n");
     print("      <button type=\"button\" class=\"cat-pill\" data-wath-action=\"toggle-anim\" title=\"Keep lights and spheres animating while you fly the camera\">Animate scene while flying</button>\n");
-    print("      <button type=\"button\" class=\"cat-pill active\" data-wath-action=\"toggle-ll\" title=\"Strictly monotonic WebGL2 fenceSync zero-queue Reflex + raw pointer input (zero blur, zero frame buildup)\">Zero-Queue Reflex</button>\n");
+    print("      <button type=\"button\" class=\"cat-pill active\" data-wath-action=\"toggle-ll\" title=\"Direct zero-copy Reflex + raw unadjusted Pointer Lock camera (zero blur, instant response)\">Zero-Queue Reflex</button>\n");
     print("      <button type=\"button\" class=\"cat-pill\" data-wath-action=\"toggle-pad\" title=\"Toggle on-screen touch flight controls for mobile and tablets\">Touch Pad</button>\n");
     print("    </div>\n");
     print("  </div>\n");
@@ -285,7 +285,7 @@ fn render_wath_live(demo_id: int, meta_p: int, meta_l: int) {
     print("      </div>\n");
     print("    </div>\n");
     print("    <div id=\"wath-fps\" class=\"fps-bar\">Starting WebAtherium GPU/Wasm pipeline...</div>\n");
-    print("    <div class=\"cam-hint\">ATHRE 3D Free-Fly: WASD / Arrows or Touch Pad to fly &middot; Space / E up &middot; Shift / Q down &middot; drag / swipe to look &middot; wheel / pinch to dolly &middot; R or double-tap for auto camera</div>\n");
+    print("    <div class=\"cam-hint\">ATHRE 3D Free-Fly: WASD / Arrows or Touch Pad to fly &middot; Space / E up &middot; Shift / Q down &middot; hold-drag locks cursor / swipe to look &middot; wheel / pinch to dolly &middot; R or double-tap for auto camera</div>\n");
     print("  </div>\n");
 
     // Live interactive compute tools

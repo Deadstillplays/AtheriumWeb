@@ -15,7 +15,7 @@
   <div id="wath-root"><div style="max-width:960px;margin:64px auto;padding:24px;color:#9494a3;font-size:14px;">Booting <strong>site.wath</strong> (WebAtherium binary container)...</div></div>
   <noscript><div style="max-width:760px;margin:40px auto;padding:20px;border:1px solid #333;">WebAtherium (.wath) requires WebAssembly enabled in your browser.</div></noscript>
   <script type="module">
-    const V = '202612062052';
+    const V = '202612062110';
     const { mountWathApp } = await import('./wath_runtime.js?v=' + V);
     mountWathApp('./site.wath?v=' + V, 'wath-root', 'home').catch((err) => {
       document.getElementById('wath-root').textContent = 'WebAtherium boot error: ' + err;
