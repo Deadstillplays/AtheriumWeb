@@ -347,8 +347,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
   applyTheme(state.theme);
 
   const metaLine = `${app.meta.crc32_hex}|${app.meta.total_bytes}|${app.meta.wasm_bytes}|${app.meta.athbin_bytes}|${app.meta.mem_pages}|${app.meta.boot_ms}|${app.meta.gpu_shader_count}`;
-  // User orbit camera (ATHRE 3D). mode 0 = auto orbit, 1 = manual. yaw/pitch in radians, dist in world units.
-  const cam = { mode: 0, yaw: 0, pitch: 0.19, dist: 6.35, animate: false, frozenTick: 0 };
+  // User free-fly camera (ATHRE 3D). mode 0 = auto orbit, 1 = WASD + look free-fly.
+  const cam = { mode: 0, ex: 0, ey: 2.65, ez: 7.8, yaw: Math.PI, pitch: -0.20, animate: false, frozenTick: 0 };
   let rafId = 0;
   let activeStage = null;
   let frameTick = 0;
@@ -358,6 +358,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
   function stopAnim() {
     if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
     if (activeStage) {
+      if (activeStage.cleanupKeys) activeStage.cleanupKeys();
       const gl = activeStage.gl;
       if (gl) {
         if (activeStage.vao) gl.deleteVertexArray(activeStage.vao);
@@ -440,30 +441,81 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const fpsEl = document.getElementById('wath-fps');
     lastFpsT = performance.now();
     fpsFrames = 0;
-    const frameArgs = ['frame', state.demo, '0', state.res, state.backend, '0', '0', '190', '635'];
+    const frameArgs = ['frame', state.demo, '0', state.res, state.backend, '0', '0', '2650', '7800', '3142', '-200'];
 
-    // --- Mouse / touch / pen camera control (Pointer Events: drag = orbit, wheel / pinch = zoom, double-tap = auto) ---
-    if (cvGl) {
-      const TAU = Math.PI * 2;
-      const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
-      const takeControl = () => {
-        if (cam.mode === 0) {
-          const t = frameTick * 0.025;
-          const dy = 1.2 + Math.sin(t * 0.4) * 0.45;
-          cam.yaw = (t * 0.55) % TAU;
-          cam.dist = Math.hypot(6.2, dy);
-          cam.pitch = Math.atan2(dy, 6.2);
-          cam.frozenTick = frameTick;
-          cam.mode = 1;
-        }
-      };
+    // --- Free-Fly WASD + Mouse/Touch Look camera control (ATHRE 3D) ---
+    const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+    const takeControl = () => {
+      if (cam.mode === 0) {
+        const t = frameTick * 0.025;
+        cam.ex = Math.sin(t * 0.42) * 7.8;
+        cam.ey = 2.65 + Math.sin(t * 0.35) * 0.55;
+        cam.ez = Math.cos(t * 0.42) * 7.8;
+        const dx = -cam.ex, dy = 1.05 - cam.ey, dz = -cam.ez;
+        cam.yaw = Math.atan2(dx, dz);
+        cam.pitch = Math.atan2(dy, Math.hypot(dx, dz));
+        cam.frozenTick = frameTick;
+        cam.mode = 1;
+      }
+    };
+    const returnAuto = () => {
+      if (!cam.animate && cam.mode === 1) frameTick = cam.frozenTick;
+      cam.mode = 0;
+    };
+    const dolly = (distDelta) => {
+      const cp = Math.cos(cam.pitch);
+      cam.ex += Math.sin(cam.yaw) * cp * distDelta;
+      cam.ey = clamp(cam.ey + Math.sin(cam.pitch) * distDelta, 0.24, 18.0);
+      cam.ez += Math.cos(cam.yaw) * cp * distDelta;
+    };
+
+    const keys = new Set();
+    const FLY_CODES = new Set([
+      'KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'KeyC',
+      'Space', 'ShiftLeft', 'ShiftRight',
+      'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+    ]);
+    const isTyping = () => {
+      const el = document.activeElement;
+      if (!el) return false;
+      const tag = el.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+    };
+    const onKeyDown = (e) => {
+      if (state.demo !== '0' || e.ctrlKey || e.metaKey || e.altKey || isTyping()) return;
+      if (e.code === 'KeyR') {
+        keys.clear();
+        returnAuto();
+        e.preventDefault();
+        return;
+      }
+      if (!FLY_CODES.has(e.code)) return;
+      e.preventDefault();
+      takeControl();
+      keys.add(e.code);
+    };
+    const onKeyUp = (e) => { keys.delete(e.code); };
+    const onBlur = () => { keys.clear(); };
+    window.addEventListener('keydown', onKeyDown, { passive: false });
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    stage.cleanupKeys = () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+      keys.clear();
+    };
+
+    const bindCanvasPointer = (cv) => {
+      if (!cv) return;
       const ptrs = new Map();
       let pinchD = 0;
-      cvGl.addEventListener('pointerdown', (e) => {
+      let lastTap = 0;
+      cv.addEventListener('pointerdown', (e) => {
         if (state.demo !== '0') return;
-        cvGl.setPointerCapture(e.pointerId);
+        cv.setPointerCapture(e.pointerId);
         ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
-        cvGl.classList.add('dragging');
+        cv.classList.add('dragging');
         takeControl();
         if (ptrs.size === 2) {
           const [p, q] = [...ptrs.values()];
@@ -471,18 +523,18 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         }
         e.preventDefault();
       });
-      cvGl.addEventListener('pointermove', (e) => {
+      cv.addEventListener('pointermove', (e) => {
         const p = ptrs.get(e.pointerId);
         if (!p) return;
         const dx = e.clientX - p.x, dy = e.clientY - p.y;
         p.x = e.clientX; p.y = e.clientY;
         if (ptrs.size === 1) {
-          cam.yaw -= dx * 0.006;
-          cam.pitch = clamp(cam.pitch + dy * 0.005, -0.1, 1.45);
+          cam.yaw -= dx * 0.0052;
+          cam.pitch = clamp(cam.pitch - dy * 0.0046, -1.45, 1.45);
         } else if (ptrs.size === 2) {
           const [a, b] = [...ptrs.values()];
           const d = Math.hypot(a.x - b.x, a.y - b.y);
-          if (pinchD > 0 && d > 0) cam.dist = clamp(cam.dist * (pinchD / d), 2.5, 16);
+          if (pinchD > 0 && d > 0) dolly((d - pinchD) * 0.025);
           pinchD = d;
         }
         e.preventDefault();
@@ -490,35 +542,54 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       const endPtr = (e) => {
         ptrs.delete(e.pointerId);
         pinchD = 0;
-        if (ptrs.size === 0) cvGl.classList.remove('dragging');
+        if (ptrs.size === 0) cv.classList.remove('dragging');
       };
-      cvGl.addEventListener('pointerup', endPtr);
-      cvGl.addEventListener('pointercancel', endPtr);
-      cvGl.addEventListener('wheel', (e) => {
+      cv.addEventListener('pointerup', endPtr);
+      cv.addEventListener('pointercancel', endPtr);
+      cv.addEventListener('wheel', (e) => {
         if (state.demo !== '0') return;
         e.preventDefault();
         takeControl();
-        cam.dist = clamp(cam.dist * Math.exp(e.deltaY * 0.0012), 2.5, 16);
+        dolly(-e.deltaY * 0.0055);
       }, { passive: false });
-      const returnAuto = () => {
-        if (!cam.animate && cam.mode === 1) frameTick = cam.frozenTick;
-        cam.mode = 0;
-      };
-      cvGl.addEventListener('dblclick', returnAuto);
-      // Double-tap (touch) -> back to auto camera
-      let lastTap = 0;
-      cvGl.addEventListener('pointerup', (e) => {
+      cv.addEventListener('dblclick', returnAuto);
+      cv.addEventListener('pointerup', (e) => {
         if (e.pointerType !== 'touch') return;
         const now = performance.now();
         if (now - lastTap < 300) returnAuto();
         lastTap = now;
       });
-    }
+    };
+    bindCanvasPointer(cvGl);
+    bindCanvasPointer(cv2d);
 
-    let lastSceneTick = -1, lastCamMode = -1, lastYawM = 1e9, lastPitchM = 1e9, lastDistC = -1;
+    let lastSceneTick = -1, lastCamMode = -1;
+    let lastEx = 1e9, lastEy = 1e9, lastEz = 1e9, lastYawM = 1e9, lastPitchM = 1e9;
     const step = () => {
       if ((cvGl && !cvGl.isConnected) && (cv2d && !cv2d.isConnected)) { stopAnim(); return; }
       const t0 = performance.now();
+      // Frame-rate-independent WASD + vertical fly motion
+      if (state.demo === '0' && cam.mode === 1 && keys.size > 0) {
+        const dtMove = stage.prevT ? Math.min(0.05, Math.max(0.001, (t0 - stage.prevT) * 0.001)) : 0.016;
+        const fwdIn = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
+        const strIn = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
+        const upIn  = (keys.has('Space') || keys.has('KeyE') ? 1 : 0) - (keys.has('ShiftLeft') || keys.has('ShiftRight') || keys.has('KeyQ') || keys.has('KeyC') ? 1 : 0);
+        if (fwdIn || strIn || upIn) {
+          const cp = Math.cos(cam.pitch);
+          const fx = Math.sin(cam.yaw) * cp, fy = Math.sin(cam.pitch), fz = Math.cos(cam.yaw) * cp;
+          const rx = -Math.cos(cam.yaw), rz = Math.sin(cam.yaw);
+          const mx = fx * fwdIn + rx * strIn;
+          const my = fy * fwdIn + upIn;
+          const mz = fz * fwdIn + rz * strIn;
+          const ml = Math.hypot(mx, my, mz);
+          if (ml > 1e-4) {
+            const sp = (5.4 * dtMove) / ml;
+            cam.ex += mx * sp;
+            cam.ey = clamp(cam.ey + my * sp, 0.24, 18.0);
+            cam.ez += mz * sp;
+          }
+        }
+      }
       frameArgs[1] = state.demo;
       const sceneTick = (state.demo === '0' && cam.mode === 1 && !cam.animate) ? cam.frozenTick : frameTick;
       frameTick++;
@@ -528,12 +599,16 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       const cm = cam.mode ? 1 : 0;
       if (cm !== lastCamMode) { lastCamMode = cm; frameArgs[5] = cm ? '1' : '0'; }
       if (cm) {
+        const ex = Math.round(cam.ex * 1000);
+        const ey = Math.round(cam.ey * 1000);
+        const ez = Math.round(cam.ez * 1000);
         const ym = Math.round(cam.yaw * 1000);
         const pm = Math.round(cam.pitch * 1000);
-        const dc = Math.round(cam.dist * 100);
-        if (ym !== lastYawM)   { lastYawM = ym;   frameArgs[6] = String(ym); }
-        if (pm !== lastPitchM) { lastPitchM = pm; frameArgs[7] = String(pm); }
-        if (dc !== lastDistC)  { lastDistC = dc;  frameArgs[8] = String(dc); }
+        if (ex !== lastEx)     { lastEx = ex;         frameArgs[6]  = String(ex); }
+        if (ey !== lastEy)     { lastEy = ey;         frameArgs[7]  = String(ey); }
+        if (ez !== lastEz)     { lastEz = ez;         frameArgs[8]  = String(ez); }
+        if (ym !== lastYawM)   { lastYawM = ym;       frameArgs[9]  = String(ym); }
+        if (pm !== lastPitchM) { lastPitchM = pm;     frameArgs[10] = String(pm); }
       }
       app.invokeFrame(frameArgs, stage);
       stage.cpuMsSum += performance.now() - t0;
