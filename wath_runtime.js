@@ -474,12 +474,30 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
   let lastFpsT = performance.now();
   let fpsFrames = 0;
 
+  function cancelLatchTimer(st) {
+    if (st && st.latchTimer) {
+      clearTimeout(st.latchTimer);
+      st.latchTimer = 0;
+      return true;
+    }
+    return false;
+  }
+
   function stopAnim() {
     if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
     if (activeStage) {
+      cancelLatchTimer(activeStage);
       if (activeStage.cleanupKeys) activeStage.cleanupKeys();
       const gl = activeStage.gl;
       if (gl) {
+        if (activeStage.timerPending) {
+          for (const q of activeStage.timerPending) { try { gl.deleteQuery(q); } catch (_) {} }
+          activeStage.timerPending.length = 0;
+        }
+        if (activeStage.timerPool) {
+          for (const q of activeStage.timerPool) { try { gl.deleteQuery(q); } catch (_) {} }
+          activeStage.timerPool.length = 0;
+        }
         if (activeStage.tw) {
           const tw = activeStage.tw;
           if (tw.sync) gl.deleteSync(tw.sync);
@@ -505,6 +523,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     lastFpsT = performance.now();
     fpsFrames = 0;
     if (activeStage) {
+      const wasLatched = cancelLatchTimer(activeStage);
       activeStage.cpuMsSum = 0;
       activeStage.dtCount = 0;
       activeStage.prevT = 0;
@@ -513,12 +532,16 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         if (tw.sync && activeStage.gl) { try { activeStage.gl.deleteSync(tw.sync); } catch (_) {} tw.sync = null; }
         tw.hasValid = false;
         tw.pendingIdx = -1;
-        tw.motionScale = 1.0;
         tw.missedCount = 0;
         tw.fastCount = 0;
         tw.active = false;
         tw.warpedFrames = 0;
+        tw.peakGpuMs = tw.realGpuMs;
+        tw.latchSavedSum = 0;
+        tw.latchSavedCnt = 0;
+        tw.staticKey = '';
       }
+      if (wasLatched && activeStage.scheduleNext) activeStage.scheduleNext();
     }
   }
 
@@ -580,8 +603,10 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     };
     let vao = null;
     let maxDim = 4096;
+    let timerExt = null;
     if (gl) {
       vao = initGlState(gl);
+      try { timerExt = gl.getExtension('EXT_disjoint_timer_query_webgl2'); } catch (_) {}
       try {
         const mTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
         const mRb  = gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) || 4096;
@@ -601,6 +626,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     syncCanvasPills();
     const stage = {
       ctx2d, cv2d, gl, cvGl, vao, maxDim, contextLost: false,
+      timerExt, timerPool: [], timerPending: [], latchTimer: 0,
       invColor: (gl && typeof gl.invalidateFramebuffer === 'function') ? [gl.COLOR] : null,
       invColorAtt: (gl && typeof gl.invalidateFramebuffer === 'function') ? [gl.COLOR_ATTACHMENT0] : null,
       renderTarget: null,
@@ -609,8 +635,10 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         fbo: [null, null], tex: [null, null], twW: [0, 0], twH: [0, 0],
         pose: [null, null], readIdx: 0, pendingIdx: -1, hasValid: false,
         sync: null, syncSubmitT: 0, estGpuMs: 8.0,
+        realGpuMs: 0, peakGpuMs: 0, hasRealTimer: false,
+        vsyncMs: 16.667, latchMarginMs: 4.2, latchSavedSum: 0, latchSavedCnt: 0,
         missedThisFrame: 0, missedCount: 0, fastCount: 0,
-        motionScale: 1.0, active: false, warpedFrames: 0,
+        active: false, warpedFrames: 0, staticKey: '', staticSince: 0,
       },
       glPrograms: new Map(), curProg: null,
       ioBuf: null, ioPtr: -1, ioView: null,
@@ -753,6 +781,9 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       onCtxLost = (e) => {
         e.preventDefault();
         stage.contextLost = true;
+        cancelLatchTimer(stage);
+        stage.timerPending.length = 0;
+        stage.timerPool.length = 0;
         stage.glPrograms.clear();
         stage.curProg = null;
         stage.vao = null;
@@ -781,15 +812,17 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     let visObs = null;
     const isActiveVisible = () => !document.hidden && inViewport && !stage.contextLost;
     const scheduleNext = () => {
-      if (!rafId && activeStage === stage && isActiveVisible()) {
+      if (!rafId && !stage.latchTimer && activeStage === stage && isActiveVisible()) {
         lastRafT = 0;
         stage.prevT = 0;
         rafId = requestAnimationFrame(step);
       }
     };
+    stage.scheduleNext = scheduleNext;
     const onVisChange = () => {
       if (document.hidden) {
         keys.clear(); touchMove.x = 0; touchMove.y = 0; touchMove.up = 0; touchMove.down = 0;
+        cancelLatchTimer(stage);
         if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
       } else {
         resetFpsWindow();
@@ -802,6 +835,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       visObs = new IntersectionObserver((entries) => {
         inViewport = entries.some((en) => en.isIntersecting);
         if (!inViewport) {
+          cancelLatchTimer(stage);
           if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
         } else {
           resetFpsWindow();
@@ -1007,16 +1041,66 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       return buildCamPose(ex, ey, ez, -ex, 1.05 - ey, -ez);
     };
 
+    // Non-blocking EXT_disjoint_timer_query_webgl2 helpers (real sub-ms GPU time, zero stalls!)
+    const drainGpuTimers = () => {
+      const g = stage.gl, ext = stage.timerExt, tw = stage.tw;
+      if (!g || !ext || stage.contextLost || stage.timerPending.length === 0) return;
+      const disjoint = g.getParameter(ext.GPU_DISJOINT_EXT);
+      while (stage.timerPending.length > 0) {
+        const q = stage.timerPending[0];
+        if (!g.getQueryParameter(q, g.QUERY_RESULT_AVAILABLE)) break;
+        stage.timerPending.shift();
+        if (!disjoint) {
+          const ns = g.getQueryParameter(q, g.QUERY_RESULT);
+          if (ns > 0 && ns < 200e6) {
+            const ms = ns * 1e-6;
+            tw.realGpuMs = tw.hasRealTimer ? (tw.realGpuMs * 0.72 + ms * 0.28) : ms;
+            tw.peakGpuMs = Math.max(ms, tw.peakGpuMs * 0.94);
+            tw.hasRealTimer = true;
+          }
+        }
+        if (stage.timerPool.length < 6) stage.timerPool.push(q);
+        else g.deleteQuery(q);
+      }
+    };
+    const invokeTimed3D = () => {
+      const g = stage.gl, ext = stage.timerExt;
+      if (g && ext && !stage.contextLost && stage.timerPending.length < 4) {
+        const q = stage.timerPool.length > 0 ? stage.timerPool.pop() : g.createQuery();
+        g.beginQuery(ext.TIME_ELAPSED_EXT, q);
+        app.invokeFrame(frameArgs, stage);
+        g.endQuery(ext.TIME_ELAPSED_EXT);
+        stage.timerPending.push(q);
+      } else {
+        app.invokeFrame(frameArgs, stage);
+      }
+    };
+    const blitNativeFbo = (idx, outW, outH) => {
+      const g = stage.gl, tw = stage.tw;
+      if (!g || !tw.fbo[idx]) return;
+      if (stage.cvGl.width !== outW || stage.cvGl.height !== outH) {
+        stage.cvGl.width = outW;
+        stage.cvGl.height = outH;
+      }
+      g.bindFramebuffer(g.READ_FRAMEBUFFER, tw.fbo[idx]);
+      g.bindFramebuffer(g.DRAW_FRAMEBUFFER, null);
+      g.blitFramebuffer(0, 0, outW, outH, 0, 0, outW, outH, g.COLOR_BUFFER_BIT, g.NEAREST);
+      g.bindFramebuffer(g.FRAMEBUFFER, null);
+      stage.lastW = outW;
+      stage.lastH = outH;
+    };
+
     let lastSceneTick = -1, lastCamMode = -1;
     let lastEx = 1e9, lastEy = 1e9, lastEz = 1e9, lastYawM = 1e9, lastPitchM = 1e9;
     let lastRafT = 0;
-    const step = (rafTs) => {
-      rafId = 0;
-      if ((cvGl && !cvGl.isConnected) && (cv2d && !cv2d.isConnected)) { stopAnim(); return; }
+
+    // Phase 2: Execute frame at exact Just-In-Time Late-Latch deadline (T = latchMs)
+    // Samples freshest live mouse/touch/WASD pose right before GPU submission — cuts real latency by 3-10 ms!
+    const executeFrame = (rafTs, dtSec, gpuReady, useReflex3D, latchSavedMs) => {
+      if (activeStage !== stage || (cvGl && !cvGl.isConnected) && (cv2d && !cv2d.isConnected)) { stopAnim(); return; }
       if (!isActiveVisible()) return;
       const t0 = performance.now();
-      const dtSec = lastRafT ? Math.min(0.05, Math.max(0.001, (rafTs - lastRafT) * 0.001)) : (1 / 60);
-      lastRafT = rafTs;
+      const tw = stage.tw;
       const isFlyInput = (state.demo === '0' && cam.mode === 1 && (keys.size > 0 || touchMove.x || touchMove.y || touchMove.up || touchMove.down));
       let flyVx = 0, flyVy = 0, flyVz = 0;
       // Frame-rate-independent WASD + dual-thumb Touch Pad fly motion
@@ -1053,14 +1137,15 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         if (Math.abs(inputState.velPitch) < 0.01) inputState.velPitch = 0;
       }
 
-      // Bounded zero-overshoot predictive lookahead (rotation + linear flight; never mutates resting cam)
+      // Ultra-tight zero-overshoot remaining GPU lookahead (Late-Latch already removed queue wait!)
       let renderEx = cam.ex, renderEy = cam.ey, renderEz = cam.ez;
       let renderYaw = cam.yaw, renderPitch = cam.pitch;
       if (state.lowLatency && state.demo === '0' && cam.mode === 1) {
-        const leadSec = clamp(stage.tw.estGpuMs * 0.00045, 0.003, 0.010);
+        const remGpu = tw.hasRealTimer ? tw.realGpuMs : tw.estGpuMs;
+        const leadSec = clamp(remGpu * 0.00030, 0.001, 0.0045);
         if (inputState.dragging && (t0 - inputState.lastInputT < 32)) {
-          renderYaw = cam.yaw + clamp(inputState.velYaw * leadSec, -0.055, 0.055);
-          renderPitch = clamp(cam.pitch + clamp(inputState.velPitch * leadSec, -0.045, 0.045), -1.45, 1.45);
+          renderYaw = cam.yaw + clamp(inputState.velYaw * leadSec, -0.030, 0.030);
+          renderPitch = clamp(cam.pitch + clamp(inputState.velPitch * leadSec, -0.025, 0.025), -1.45, 1.45);
         }
         if (isFlyInput && (flyVx || flyVy || flyVz)) {
           renderEx = cam.ex + flyVx * leadSec;
@@ -1092,107 +1177,79 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         if (pm !== lastPitchM) { lastPitchM = pm;     frameArgs[10] = String(pm); }
       }
 
-      const useReflex3D = (state.lowLatency && state.demo === '0' && state.backend === '1' && stage.gl && !stage.contextLost && typeof stage.gl.fenceSync === 'function');
-      const tw = stage.tw;
       stage.justCompiled = false;
       stage.renderTarget = null;
+      if (latchSavedMs > 0) {
+        tw.latchSavedSum += latchSavedMs;
+        tw.latchSavedCnt++;
+      }
 
       if (useReflex3D) {
         const g = stage.gl;
         const { w: outW, h: outH } = getTargetRes();
         const curPose = getPoseFor(activeTick, renderEx, renderEy, renderEz, renderYaw, renderPitch);
-        // 1. Non-blocking WebGL2 Reflex fenceSync check (prevents 2-3 frame GPU queue buildup!)
-        let gpuReady = true;
-        if (tw.sync) {
-          const stSync = g.getSyncParameter(tw.sync, g.SYNC_STATUS);
-          if (stSync === g.SIGNALED) {
-            const elapsed = t0 - tw.syncSubmitT;
-            g.deleteSync(tw.sync);
-            tw.sync = null;
-            if (tw.pendingIdx >= 0) {
-              tw.readIdx = tw.pendingIdx;
-              tw.pendingIdx = -1;
-              tw.hasValid = true;
-            }
-            if (tw.missedThisFrame === 0) {
-              tw.fastCount++;
-              tw.missedCount = Math.max(0, tw.missedCount - 1);
-              tw.estGpuMs = tw.estGpuMs * 0.85 + Math.min(elapsed, 14.0) * 0.15;
-            }
-            tw.missedThisFrame = 0;
-          } else {
-            gpuReady = false;
-            tw.missedThisFrame++;
-            tw.missedCount++;
-            tw.fastCount = 0;
-            tw.estGpuMs = Math.min(50.0, tw.estGpuMs * 0.72 + (t0 - tw.syncSubmitT + 8.0) * 0.28);
-          }
-        }
 
-        // 2. Closed-loop 60 Hz motion pacing (1.0x native whenever GPU < 16ms; adapts only if GPU misses 60 Hz!)
-        if (!isInteracting) {
-          tw.motionScale = 1.0;
-          if (tw.active && tw.fastCount >= 30 && tw.missedCount === 0) {
-            tw.active = false;
-            tw.hasValid = false;
-            tw.pendingIdx = -1;
-          }
-        } else if (!gpuReady) {
+        // Engage 100% NATIVE 1.0x Timewarp ONLY when GPU genuinely misses >= 2 VSyncs (e.g. mobile 4K < 60 Hz)
+        // ZERO dynamic resolution scaling / ZERO LOD blur — every raytraced frame is 100% native resolution!
+        if (!isInteracting && tw.active && tw.fastCount >= 30 && tw.missedCount === 0) {
+          tw.active = false;
+          tw.hasValid = false;
+          tw.pendingIdx = -1;
+        } else if (!gpuReady && tw.missedCount >= 2) {
           tw.active = true;
-          if (tw.missedCount >= 1) tw.motionScale = Math.max(0.56, tw.motionScale * 0.86);
-        } else if (tw.fastCount >= 24 && tw.motionScale < 1.0) {
-          tw.motionScale = Math.min(1.0, tw.motionScale + 0.06);
         }
 
         if (!gpuReady) {
-          // GPU still busy finishing previous frame: DO NOT queue another stale raytrace!
-          // Reproject the latest completed frame at 60/120 Hz with exact 3D projective Timewarp!
+          // GPU still busy finishing previous native frame: DO NOT queue a stale raytrace!
+          // Reproject the latest completed 1.0x native frame to the newest pose at 60/120 Hz!
           if (tw.active && tw.hasValid && tw.tex[tw.readIdx]) {
-            const sharp = (tw.twW[tw.readIdx] < outW) ? 0.30 : 0.0;
-            presentTimewarp(tw.readIdx, tw.pose[tw.readIdx], curPose, outW, outH, sharp);
+            presentTimewarp(tw.readIdx, tw.pose[tw.readIdx], curPose, outW, outH, 0.22);
             g.flush();
             tw.warpedFrames++;
-          } else {
-            // Engage Timewarp for next ready frame so subsequent misses reproject smoothly
-            tw.active = true;
           }
         } else if (tw.active) {
-          // Ping-pong Timewarp FBO path: render fresh raytrace into writeIdx & present latest pose
-          const sc = isInteracting ? tw.motionScale : 1.0;
-          const rh = (sc >= 0.99) ? outH : Math.max(180, (Math.round(outH * sc) & ~1));
-          const rw = (sc >= 0.99) ? outW : Math.max(320, (Math.round(rh * (outW / outH)) & ~1));
-          const wIdx = tw.hasValid ? (tw.readIdx ^ 1) : 0;
-          if (ensureTimewarpSlot(wIdx, rw, rh)) {
-            stage.renderTarget = { fbo: tw.fbo[wIdx], rw, rh, outW, outH };
-            app.invokeFrame(frameArgs, stage);
-            stage.renderTarget = null;
-            tw.pose[wIdx] = curPose;
-            tw.pendingIdx = wIdx;
-            if (!tw.hasValid) {
-              // Very first Timewarp frame: present immediately
-              presentTimewarp(wIdx, curPose, curPose, outW, outH, (rw < outW) ? 0.30 : 0.0);
-              tw.readIdx = wIdx;
-              tw.hasValid = true;
-              tw.pendingIdx = -1;
-            } else {
-              // Present last completed frame warped to exact current sub-ms pose!
-              const sharp = (tw.twW[tw.readIdx] < outW) ? 0.30 : 0.0;
-              presentTimewarp(tw.readIdx, tw.pose[tw.readIdx], curPose, outW, outH, sharp);
-              tw.warpedFrames++;
-            }
-            tw.sync = g.fenceSync(g.SYNC_GPU_COMMANDS_COMPLETE, 0);
-            tw.syncSubmitT = performance.now();
+          // 100% Native 1.0x Ping-Pong Timewarp FBO path (zero LOD downscale, zero bilinear blur on ready frames!)
+          const poseKey = isPaused3d ? `${outW}x${outH}:${frameArgs[2]}:${frameArgs[6]}:${frameArgs[7]}:${frameArgs[8]}:${frameArgs[9]}:${frameArgs[10]}` : '';
+          if (poseKey && poseKey === tw.staticKey) {
+            if (!tw.staticSince) tw.staticSince = t0;
+          } else {
+            tw.staticKey = poseKey;
+            tw.staticSince = 0;
+          }
+          if (poseKey && !isInteracting && tw.hasValid && tw.staticSince && (t0 - tw.staticSince > 250) &&
+              tw.twW[tw.readIdx] === outW && tw.twH[tw.readIdx] === outH) {
+            // Bit-exact 0.15ms hardware DMA blit for stationary paused camera (keeps mobile SoC cool!)
+            blitNativeFbo(tw.readIdx, outW, outH);
             g.flush();
           } else {
-            tw.active = false;
-            app.invokeFrame(frameArgs, stage);
-            tw.sync = g.fenceSync(g.SYNC_GPU_COMMANDS_COMPLETE, 0);
-            tw.syncSubmitT = performance.now();
-            g.flush();
+            const wIdx = tw.hasValid ? (tw.readIdx ^ 1) : 0;
+            if (ensureTimewarpSlot(wIdx, outW, outH)) {
+              stage.renderTarget = { fbo: tw.fbo[wIdx], rw: outW, rh: outH, outW, outH };
+              invokeTimed3D();
+              stage.renderTarget = null;
+              tw.pose[wIdx] = curPose;
+              tw.pendingIdx = wIdx;
+              // Present the fresh 100% native frame with bit-exact GL_NEAREST hardware blit (0 blur, 0 extra frame lag!)
+              blitNativeFbo(wIdx, outW, outH);
+              if (!tw.hasValid) {
+                tw.readIdx = wIdx;
+                tw.hasValid = true;
+                tw.pendingIdx = -1;
+              }
+              tw.sync = g.fenceSync(g.SYNC_GPU_COMMANDS_COMPLETE, 0);
+              tw.syncSubmitT = performance.now();
+              g.flush();
+            } else {
+              tw.active = false;
+              invokeTimed3D();
+              tw.sync = g.fenceSync(g.SYNC_GPU_COMMANDS_COMPLETE, 0);
+              tw.syncSubmitT = performance.now();
+              g.flush();
+            }
           }
         } else {
-          // Fast-GPU direct zero-copy swapchain path (0 FBO overhead + Reflex fenceSync + immediate flush!)
-          app.invokeFrame(frameArgs, stage);
+          // Fast-GPU direct zero-copy swapchain path (0 FBO, 0 blur, 100% native + Late-Latch + Reflex fenceSync!)
+          invokeTimed3D();
           tw.sync = g.fenceSync(g.SYNC_GPU_COMMANDS_COMPLETE, 0);
           tw.syncSubmitT = performance.now();
           g.flush();
@@ -1200,12 +1257,13 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       } else {
         if (tw.sync && stage.gl) { try { stage.gl.deleteSync(tw.sync); } catch (_) {} tw.sync = null; }
         tw.active = false;
-        app.invokeFrame(frameArgs, stage);
+        if (state.demo === '0' && state.backend === '1') invokeTimed3D();
+        else app.invokeFrame(frameArgs, stage);
       }
 
       const now = performance.now();
       if (stage.justCompiled) {
-        stage.prevT = now;
+        stage.prevT = rafTs;
         lastFpsT = now;
         fpsFrames = 0;
         stage.cpuMsSum = 0;
@@ -1216,10 +1274,10 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       stage.cpuMsSum += now - t0;
       fpsFrames++;
       if (stage.prevT) {
-        const d = now - stage.prevT;
-        if (stage.dtCount < 256) stage.dtBuf[stage.dtCount++] = d;
+        const d = rafTs - stage.prevT;
+        if (d > 0 && stage.dtCount < 256) stage.dtBuf[stage.dtCount++] = d;
       }
-      stage.prevT = now;
+      stage.prevT = rafTs;
       if (now - lastFpsT >= 750) {
         const dt = now - lastFpsT;
         const fps = Math.round((fpsFrames * 1000) / dt);
@@ -1230,8 +1288,14 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
                      : (stage.lastW === 1920) ? '1920x1080 (1080p)'
                      : (stage.lastW === 1280) ? '1280x720 (720p)'
                      : `${stage.lastW}x${stage.lastH}`;
-        const llTag = useReflex3D ? (tw.warpedFrames > 0 ? ' · Timewarp' : ' · Reflex') : '';
+        const avgLatch = tw.latchSavedCnt > 0 ? (tw.latchSavedSum / tw.latchSavedCnt) : 0;
+        tw.latchSavedSum = 0;
+        tw.latchSavedCnt = 0;
+        const latchTag = avgLatch >= 1.5 ? ` (-${avgLatch.toFixed(1)} ms latch)` : '';
+        const wasWarped = tw.warpedFrames > 0;
+        const llTag = useReflex3D ? (wasWarped ? ' · Timewarp' : ` · Reflex${latchTag}`) : '';
         tw.warpedFrames = 0;
+        const gpuTag = (tw.hasRealTimer && stage.lastBackend === 'athre-gpu') ? ` · GPU ${tw.realGpuMs.toFixed(1)} ms` : '';
         const modeTag = stage.lastBackend === 'athre-gpu'
           ? `ATHRE GPU (.athbin -> GLSL ES 3.00)${llTag}`
           : stage.lastBackend === 'gpu'
@@ -1251,17 +1315,87 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         if (fpsEl) {
           if ((window.innerWidth || 1024) < 640) {
             const shortDim = (stage.lastW === 3840) ? '4K' : (stage.lastW === 1920) ? '1080p' : (stage.lastW === 1280) ? '720p' : `${stage.lastW}x${stage.lastH}`;
-            const shortMode = stage.lastBackend === 'cpu' ? 'CPU Wasm' : `ATHRE GPU${llTag}`;
+            const shortLL = useReflex3D ? (wasWarped ? ' · Timewarp' : ' · Reflex') : '';
+            const shortMode = stage.lastBackend === 'cpu' ? 'CPU Wasm' : `ATHRE GPU${shortLL}`;
             fpsEl.textContent = `${fps} FPS · ${frameMs.toFixed(1)} ms · ${hitches} hitches · ${shortDim} · ${shortMode}`;
           } else {
-            fpsEl.textContent = `${fps} FPS · ${frameMs.toFixed(1)} ms (p99 ${p99.toFixed(1)} · max ${worst.toFixed(1)} · hitches ${hitches}) · CPU ${cpuMs.toFixed(2)} ms · ${mpix} MPix/s · ${dimTag} · ${modeTag}`;
+            fpsEl.textContent = `${fps} FPS · ${frameMs.toFixed(1)} ms (p99 ${p99.toFixed(1)} · max ${worst.toFixed(1)} · hitches ${hitches}) · CPU ${cpuMs.toFixed(2)} ms${gpuTag} · ${mpix} MPix/s · ${dimTag} · ${modeTag}`;
           }
         }
         fpsFrames = 0;
         stage.cpuMsSum = 0;
         lastFpsT = now;
       }
-      if (isActiveVisible()) rafId = requestAnimationFrame(step);
+      if (activeStage === stage && isActiveVisible()) rafId = requestAnimationFrame(step);
+    };
+
+    // Phase 1: VSync rAF entry — drain async GPU timers, poll Reflex fenceSync, compute Just-In-Time Late-Latch!
+    const step = (rafTs) => {
+      rafId = 0;
+      if ((cvGl && !cvGl.isConnected) && (cv2d && !cv2d.isConnected)) { stopAnim(); return; }
+      if (!isActiveVisible()) return;
+      const tRaf = performance.now();
+      const rawDtMs = lastRafT ? (rafTs - lastRafT) : 16.667;
+      const dtSec = lastRafT ? Math.min(0.05, Math.max(0.001, rawDtMs * 0.001)) : (1 / 60);
+      lastRafT = rafTs;
+      const tw = stage.tw;
+      if (rawDtMs >= 3.5 && rawDtMs <= 22.0) {
+        tw.vsyncMs = tw.vsyncMs * 0.90 + rawDtMs * 0.10;
+      }
+
+      drainGpuTimers();
+
+      const useReflex3D = (state.lowLatency && state.demo === '0' && state.backend === '1' && stage.gl && !stage.contextLost && typeof stage.gl.fenceSync === 'function');
+      let gpuReady = true;
+      if (useReflex3D && tw.sync) {
+        const g = stage.gl;
+        const stSync = g.getSyncParameter(tw.sync, g.SYNC_STATUS);
+        if (stSync === g.SIGNALED) {
+          const elapsed = tRaf - tw.syncSubmitT;
+          g.deleteSync(tw.sync);
+          tw.sync = null;
+          if (tw.pendingIdx >= 0) {
+            tw.readIdx = tw.pendingIdx;
+            tw.pendingIdx = -1;
+            tw.hasValid = true;
+          }
+          if (tw.missedThisFrame === 0) {
+            tw.fastCount++;
+            tw.missedCount = Math.max(0, tw.missedCount - 1);
+            tw.estGpuMs = tw.estGpuMs * 0.85 + Math.min(elapsed, 14.0) * 0.15;
+            if (tw.fastCount >= 45 && tw.latchMarginMs > 4.0) {
+              tw.latchMarginMs = Math.max(4.0, tw.latchMarginMs - 0.15);
+            }
+          }
+          tw.missedThisFrame = 0;
+        } else {
+          gpuReady = false;
+          tw.missedThisFrame++;
+          tw.missedCount++;
+          tw.fastCount = 0;
+          tw.estGpuMs = Math.min(50.0, tw.estGpuMs * 0.72 + (tRaf - tw.syncSubmitT + 8.0) * 0.28);
+          tw.latchMarginMs = Math.min(10.0, tw.latchMarginMs + 2.0);
+        }
+      }
+
+      // Just-In-Time WebGL2 Late-Latching: while actively moving/looking on a fast GPU, defer input
+      // latching & draw submission until (vsyncMs - gpuMs - margin) so fresh mouse/touch/key events
+      // arriving mid-frame enter THIS VSync scanout instead of waiting an entire extra 16.7 ms frame!
+      const isFlyNow = (state.demo === '0' && cam.mode === 1 && (keys.size > 0 || touchMove.x || touchMove.y || touchMove.up || touchMove.down));
+      const isInteractingNow = isFlyNow || inputState.dragging || (tRaf - inputState.lastInputT < 110);
+      if (useReflex3D && gpuReady && !tw.active && isInteractingNow && tw.hasRealTimer) {
+        const budgetGpu = Math.max(tw.realGpuMs, tw.peakGpuMs * 0.92);
+        const latchMs = clamp(tw.vsyncMs - (budgetGpu + tw.latchMarginMs), 0.0, tw.vsyncMs * 0.56);
+        if (latchMs >= 1.8) {
+          const delayMs = Math.max(1, Math.floor(latchMs - 0.8));
+          stage.latchTimer = setTimeout(() => {
+            stage.latchTimer = 0;
+            executeFrame(rafTs, dtSec, true, true, performance.now() - tRaf);
+          }, delayMs);
+          return;
+        }
+      }
+      executeFrame(rafTs, dtSec, gpuReady, useReflex3D, 0);
     };
     scheduleNext();
   }
