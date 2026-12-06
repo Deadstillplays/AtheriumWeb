@@ -109,6 +109,7 @@ function compileGpuProgram(gl, rawSrc) {
     uIo: gl.getUniformLocation(prog, 'u_io'),
     lastW: -1,
     lastH: -1,
+    lastArg0: null,
   };
 }
 
@@ -220,10 +221,11 @@ export async function loadWath(url) {
               }
               gl.uniform4fv(entry.uIo, curStage.ioView);
             }
-            if (entry.uArg0) gl.uniform1i(entry.uArg0, 0);
+            if (entry.uArg0 && entry.lastArg0 !== 0) { gl.uniform1i(entry.uArg0, 0); entry.lastArg0 = 0; }
             curStage.lastBackend = 'athre-gpu';
           } else {
-            if (entry.uArg0) gl.uniform1i(entry.uArg0, Number(r3) | 0);
+            const a0 = Number(r3) | 0;
+            if (entry.uArg0 && entry.lastArg0 !== a0) { gl.uniform1i(entry.uArg0, a0); entry.lastArg0 = a0; }
             curStage.lastBackend = 'gpu';
           }
           // Zero-sync fullscreen triangle draw (no timer/IPC polling, no redundant clear)
@@ -407,10 +409,10 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const ctx2d = cv2d ? cv2d.getContext('2d', { alpha: false }) : null;
     // Native RGBA8 triple-buffered WebGL2 context:
     // - alpha: true avoids ANGLE/Mesa RGB emulation & unlocks hardware CCS/DCC fast-clear + Wayland DMA-BUF zero-copy
-    // - zero desynchronized / zero per-frame GPU query IPC polling -> smooth frame pacing across ALL GPUs & OSes
+    // - desynchronized: false preserves smooth triple-buffered compositor VSync pacing at 4K (zero front-buffer stutter)
     const gl = cvGl ? cvGl.getContext('webgl2', {
-      alpha: false,
-      desynchronized: true,
+      alpha: true,
+      desynchronized: false,
       antialias: false,
       depth: false,
       stencil: false,
@@ -447,14 +449,15 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
     const takeControl = () => {
       if (cam.mode === 0) {
-        const t = frameTick * 0.025;
+        const ft = Math.floor(frameTick);
+        const t = ft * 0.025;
         cam.ex = Math.sin(t * 0.42) * 7.8;
         cam.ey = 2.65 + Math.sin(t * 0.35) * 0.55;
         cam.ez = Math.cos(t * 0.42) * 7.8;
         const dx = -cam.ex, dy = 1.05 - cam.ey, dz = -cam.ez;
         cam.yaw = Math.atan2(dx, dz);
         cam.pitch = Math.atan2(dy, Math.hypot(dx, dz));
-        cam.frozenTick = frameTick;
+        cam.frozenTick = ft;
         cam.mode = 1;
       }
     };
@@ -568,9 +571,9 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const step = () => {
       if ((cvGl && !cvGl.isConnected) && (cv2d && !cv2d.isConnected)) { stopAnim(); return; }
       const t0 = performance.now();
+      const dtSec = stage.prevT ? Math.min(0.05, Math.max(0.001, (t0 - stage.prevT) * 0.001)) : (1 / 60);
       // Frame-rate-independent WASD + vertical fly motion
       if (state.demo === '0' && cam.mode === 1 && keys.size > 0) {
-        const dtMove = stage.prevT ? Math.min(0.05, Math.max(0.001, (t0 - stage.prevT) * 0.001)) : 0.016;
         const fwdIn = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
         const strIn = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
         const upIn  = (keys.has('Space') || keys.has('KeyE') ? 1 : 0) - (keys.has('ShiftLeft') || keys.has('ShiftRight') || keys.has('KeyQ') || keys.has('KeyC') ? 1 : 0);
@@ -583,7 +586,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
           const mz = fz * fwdIn + rz * strIn;
           const ml = Math.hypot(mx, my, mz);
           if (ml > 1e-4) {
-            const sp = (5.4 * dtMove) / ml;
+            const sp = (5.4 * dtSec) / ml;
             cam.ex += mx * sp;
             cam.ey = clamp(cam.ey + my * sp, 0.24, 18.0);
             cam.ez += mz * sp;
@@ -591,8 +594,9 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         }
       }
       frameArgs[1] = state.demo;
-      const sceneTick = (state.demo === '0' && cam.mode === 1 && !cam.animate) ? cam.frozenTick : frameTick;
-      frameTick++;
+      const isPaused3d = (state.demo === '0' && cam.mode === 1 && !cam.animate);
+      if (!isPaused3d) frameTick += dtSec * 60.0;
+      const sceneTick = Math.floor(isPaused3d ? cam.frozenTick : frameTick);
       if (sceneTick !== lastSceneTick) { lastSceneTick = sceneTick; frameArgs[2] = String(sceneTick); }
       frameArgs[3] = state.res;
       frameArgs[4] = state.backend;

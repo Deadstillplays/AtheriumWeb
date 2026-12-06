@@ -443,13 +443,13 @@ fn _build_athre_3d_scene(sc: int, tick: int, cam_mode: int,
         athre_camera_look_at(sc, cam_x, cam_y, cam_z, 0.0, 1.05, 0.0, 54.0);
     }
 
-    // Warm golden directional sun + dynamic orbiting cyan point light + balanced studio sky
+    // Warm golden directional sun + orbiting cool-cyan point light + 3-Zone Hemisphere GI + cinematic Mie sky
     let px: float = sin(t * 1.25) * 3.1;
     let py: float = 2.25 + cos(t * 1.65) * 0.42;
     let pz: float = cos(t * 1.25) * 3.1;
-    athre_set_sun(sc, 0.58, 0.74, 0.34, 1.0, 0.94, 0.84, 1.50);
-    athre_set_point_light(sc, px, py, pz, 0.20, 0.74, 1.0, 3.0);
-    athre_set_sky(sc, 0.28, 0.34, 0.48, 0.04, 0.08, 0.19);
+    athre_set_sun(sc, 0.58, 0.74, 0.34, 1.0, 0.93, 0.80, 1.55);
+    athre_set_point_light(sc, px, py, pz, 0.18, 0.76, 1.0, 3.0);
+    athre_set_sky(sc, 0.30, 0.38, 0.54, 0.025, 0.06, 0.18);
 
     // 8 Material Showcase Spheres (4+4 balanced spatial BVH clusters; refl, rough, metal, emit):
     // 0: Hovering Mirror Chrome centerpiece (96% mirror, razor-sharp GGX)
