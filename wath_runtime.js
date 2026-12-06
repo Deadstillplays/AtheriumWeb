@@ -407,12 +407,12 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     syncCanvasPills();
 
     const ctx2d = cv2d ? cv2d.getContext('2d', { alpha: false }) : null;
-    // Native RGBA8 triple-buffered WebGL2 context:
+    // Low-latency native RGBA8 WebGL2 context:
     // - alpha: true avoids ANGLE/Mesa RGB emulation & unlocks hardware CCS/DCC fast-clear + Wayland DMA-BUF zero-copy
-    // - desynchronized: false preserves smooth triple-buffered compositor VSync pacing at 4K (zero front-buffer stutter)
+    // - desynchronized: true bypasses 2-3 frame triple-buffered VSync input queue lag & 60->30 FPS cliff under desktop noise
     const gl = cvGl ? cvGl.getContext('webgl2', {
       alpha: true,
-      desynchronized: false,
+      desynchronized: true,
       antialias: false,
       depth: false,
       stencil: false,
@@ -443,7 +443,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const fpsEl = document.getElementById('wath-fps');
     lastFpsT = performance.now();
     fpsFrames = 0;
-    const frameArgs = ['frame', state.demo, '0', state.res, state.backend, '0', '0', '2650', '7800', '3142', '-200'];
+    const frameArgs = ['frame', state.demo, '0', state.res, state.backend, '0', '0', '26500', '78000', '314159', '-20000'];
 
     // --- Free-Fly WASD + Mouse/Touch Look camera control (ATHRE 3D) ---
     const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -568,10 +568,12 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
 
     let lastSceneTick = -1, lastCamMode = -1;
     let lastEx = 1e9, lastEy = 1e9, lastEz = 1e9, lastYawM = 1e9, lastPitchM = 1e9;
-    const step = () => {
+    let lastRafT = 0;
+    const step = (rafTs) => {
       if ((cvGl && !cvGl.isConnected) && (cv2d && !cv2d.isConnected)) { stopAnim(); return; }
       const t0 = performance.now();
-      const dtSec = stage.prevT ? Math.min(0.05, Math.max(0.001, (t0 - stage.prevT) * 0.001)) : (1 / 60);
+      const dtSec = lastRafT ? Math.min(0.05, Math.max(0.001, (rafTs - lastRafT) * 0.001)) : (1 / 60);
+      lastRafT = rafTs;
       // Frame-rate-independent WASD + vertical fly motion
       if (state.demo === '0' && cam.mode === 1 && keys.size > 0) {
         const fwdIn = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
@@ -603,11 +605,11 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       const cm = cam.mode ? 1 : 0;
       if (cm !== lastCamMode) { lastCamMode = cm; frameArgs[5] = cm ? '1' : '0'; }
       if (cm) {
-        const ex = Math.round(cam.ex * 1000);
-        const ey = Math.round(cam.ey * 1000);
-        const ez = Math.round(cam.ez * 1000);
-        const ym = Math.round(cam.yaw * 1000);
-        const pm = Math.round(cam.pitch * 1000);
+        const ex = Math.round(cam.ex * 10000);
+        const ey = Math.round(cam.ey * 10000);
+        const ez = Math.round(cam.ez * 10000);
+        const ym = Math.round(cam.yaw * 100000);
+        const pm = Math.round(cam.pitch * 100000);
         if (ex !== lastEx)     { lastEx = ex;         frameArgs[6]  = String(ex); }
         if (ey !== lastEy)     { lastEy = ey;         frameArgs[7]  = String(ey); }
         if (ez !== lastEz)     { lastEz = ez;         frameArgs[8]  = String(ez); }

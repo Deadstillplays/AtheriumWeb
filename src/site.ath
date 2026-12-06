@@ -393,10 +393,10 @@ fn main() {
                           _parse_int_raw(back_p, bl, 1),
                           _parse_int_raw(query_p, cml, 0),
                           _parse_int_raw(query_p + 32, exl, 0),
-                          _parse_int_raw(query_p + 64, eyl, 2650),
-                          _parse_int_raw(query_p + 96, ezl, 7800),
-                          _parse_int_raw(query_p + 128, cyl, 3142),
-                          _parse_int_raw(query_p + 160, cpl, -200));
+                          _parse_int_raw(query_p + 64, eyl, 26500),
+                          _parse_int_raw(query_p + 96, ezl, 78000),
+                          _parse_int_raw(query_p + 128, cyl, 314159),
+                          _parse_int_raw(query_p + 160, cpl, -20000));
         return;
     }
     if (_str_eq_raw(cmd_p, cmd_l, "sieve")) {

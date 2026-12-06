@@ -424,12 +424,12 @@ fn _build_athre_3d_scene(sc: int, tick: int, cam_mode: int,
     athre_set_fog(sc, 0.019, 0.15, 1.18);
 
     if (cam_mode == 1) {
-        // Free-fly WASD + mouse-look camera (eye pos in milli-units, yaw/pitch in milli-radians)
-        let ex: float = ex_mm * 0.001;
-        let ey: float = ey_mm * 0.001;
-        let ez: float = ez_mm * 0.001;
-        let yaw: float = yaw_m * 0.001;
-        let pitch: float = pitch_m * 0.001;
+        // Free-fly WASD + mouse-look camera (0.1mm eye pos, 10-microradian yaw/pitch -> 0.036px precision at 4K!)
+        let ex: float = ex_mm * 0.0001;
+        let ey: float = ey_mm * 0.0001;
+        let ez: float = ez_mm * 0.0001;
+        let yaw: float = yaw_m * 0.00001;
+        let pitch: float = pitch_m * 0.00001;
         let cp: float = cos(pitch);
         let fx: float = sin(yaw) * cp;
         let fy: float = sin(pitch);
