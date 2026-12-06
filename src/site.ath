@@ -266,13 +266,24 @@ fn render_wath_live(demo_id: int, meta_p: int, meta_l: int) {
     print("      <button type=\"button\" class=\"cat-pill active\" data-wath-backend=\"1\">GPU (.athbin&rarr;GLSL)</button>\n");
     print("      <button type=\"button\" class=\"cat-pill\" data-wath-backend=\"0\">CPU (Wasm SIMD128)</button>\n");
     print("      <button type=\"button\" class=\"cat-pill\" data-wath-action=\"toggle-anim\" title=\"Keep lights and spheres animating while you fly the camera\">Animate scene while flying</button>\n");
+    print("      <button type=\"button\" class=\"cat-pill\" data-wath-action=\"toggle-pad\" title=\"Toggle on-screen touch flight controls for mobile and tablets\">Touch Pad</button>\n");
     print("    </div>\n");
     print("  </div>\n");
     print("  <div class=\"canvas-stage\">\n");
-    print("    <canvas id=\"wath-gl-canvas\" width=\"1920\" height=\"1080\"></canvas>\n");
-    print("    <canvas id=\"wath-canvas\" width=\"480\" height=\"270\" style=\"display:none;\"></canvas>\n");
-    print("    <div id=\"wath-fps\" class=\"fps-bar\">Starting WebAtherium 1080p/4K GPU shader pipeline...</div>\n");
-    print("    <div class=\"cam-hint\">ATHRE 3D Free-Fly: WASD / Arrows to fly &middot; Space / E up &middot; Shift / Q down &middot; drag / swipe to look &middot; wheel / pinch to dolly &middot; R or double-click for auto camera</div>\n");
+    print("    <div class=\"canvas-wrap\">\n");
+    print("      <canvas id=\"wath-gl-canvas\" width=\"1920\" height=\"1080\"></canvas>\n");
+    print("      <canvas id=\"wath-canvas\" width=\"480\" height=\"270\" style=\"display:none;\"></canvas>\n");
+    print("      <div id=\"wath-touch-pad\" class=\"touch-pad\" aria-label=\"Touch flight controls\">\n");
+    print("        <div id=\"wath-joy\" class=\"joy-base\"><div id=\"wath-joy-knob\" class=\"joy-knob\"></div></div>\n");
+    print("        <div class=\"touch-btns\">\n");
+    print("          <button type=\"button\" class=\"tbtn\" data-wath-fly=\"up\" aria-label=\"Fly up\">UP</button>\n");
+    print("          <button type=\"button\" class=\"tbtn\" data-wath-fly=\"down\" aria-label=\"Fly down\">DN</button>\n");
+    print("          <button type=\"button\" class=\"tbtn tbtn-rst\" data-wath-fly=\"reset\" aria-label=\"Reset camera\">AUTO</button>\n");
+    print("        </div>\n");
+    print("      </div>\n");
+    print("    </div>\n");
+    print("    <div id=\"wath-fps\" class=\"fps-bar\">Starting WebAtherium GPU/Wasm pipeline...</div>\n");
+    print("    <div class=\"cam-hint\">ATHRE 3D Free-Fly: WASD / Arrows or Touch Pad to fly &middot; Space / E up &middot; Shift / Q down &middot; drag / swipe to look &middot; wheel / pinch to dolly &middot; R or double-tap for auto camera</div>\n");
     print("  </div>\n");
 
     // Live interactive compute tools

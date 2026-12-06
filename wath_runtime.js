@@ -186,13 +186,20 @@ export async function loadWath(url) {
         //   0x97: R0=fn_pc, R1=w, R2=h, R3=arg0
         //   0x98: R0=fn_pc, R1=w, R2=h, R3=io_ptr (1024 B = 64 vec4 Smart I/O block -> u_io[64])
         if (id === 0x97 || id === 0x98) {
-          if (!curStage || !curStage.gl) return -1n;
+          if (!curStage || !curStage.gl || curStage.contextLost) return -1n;
           const fnPc = Number(r0) >>> 0;
-          const w = Number(r1) | 0, h = Number(r2) | 0;
+          let w = Number(r1) | 0, h = Number(r2) | 0;
           if (w <= 0 || h <= 0) return -1n;
+          // Universal GPU safety: clamp proportionally to hardware MAX_TEXTURE/RENDERBUFFER/VIEWPORT size
+          if (curStage.maxDim && (w > curStage.maxDim || h > curStage.maxDim)) {
+            const sc = curStage.maxDim / Math.max(w, h);
+            w = Math.max(16, (Math.floor(w * sc) & ~1));
+            h = Math.max(16, (Math.floor(h * sc) & ~1));
+          }
           const fragSrc = mod.gpuShaders.get(fnPc);
           if (!fragSrc) return -1n;
           const gl = curStage.gl;
+          if (gl.isContextLost && gl.isContextLost()) { curStage.contextLost = true; return -1n; }
           let entry = curStage.glPrograms.get(fnPc);
           if (entry === undefined) {
             entry = compileGpuProgram(gl, fragSrc);
@@ -230,6 +237,8 @@ export async function loadWath(url) {
             if (entry.uArg0 && entry.lastArg0 !== a0) { gl.uniform1i(entry.uArg0, a0); entry.lastArg0 = a0; }
             curStage.lastBackend = 'gpu';
           }
+          // Mobile TBDR (Adreno/Mali/Apple Metal) zero-DRAM-load hint before fullscreen overwrite
+          if (curStage.invColor) gl.invalidateFramebuffer(gl.FRAMEBUFFER, curStage.invColor);
           // Zero-sync fullscreen triangle draw (no timer/IPC polling, no redundant clear)
           gl.drawArrays(gl.TRIANGLES, 0, 3);
           curStage.lastW = w;
@@ -338,13 +347,17 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     return validRoutes.has(h) ? h : defaultRoute;
   };
 
+  const isCoarsePointer = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+  const isSmallMobile = isCoarsePointer || (Math.min(window.innerWidth || 1024, screen.width || 1024) < 768);
   const state = {
     route: hashRoute(),
     cat: 'all',
     query: '',
     demo: '0',
-    res: '2',      // default: 1080p (1920x1080)
-    backend: '1',  // default: GPU WebGL2 (.athbin -> GLSL ES 3.00)
+    res: isSmallMobile ? '1' : '2', // 720p default on mobile phones (60 FPS + low heat), 1080p on desktop
+    userPickedRes: false,
+    backend: '1',  // default: GPU WebGL2 (.athbin -> GLSL ES 3.00), auto-falls back to CPU Wasm if unavailable
+    touchPad: isCoarsePointer,
     theme: (() => { try { return localStorage.getItem('ath_theme') || 'auto'; } catch (_) { return 'auto'; } })(),
     hashInput: 'Atherium v0.27.0',
   };
@@ -399,6 +412,11 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     });    root.querySelectorAll('[data-wath-action="toggle-anim"]').forEach((b) => {
       b.classList.toggle('active', cam.animate);
     });
+    root.querySelectorAll('[data-wath-action="toggle-pad"]').forEach((b) => {
+      b.classList.toggle('active', state.touchPad);
+    });
+    const padEl = document.getElementById('wath-touch-pad');
+    if (padEl) padEl.classList.toggle('touch-on', state.touchPad && state.demo === '0');
   }
 
   function startCanvasIfPresent() {
@@ -406,12 +424,12 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const cv2d = document.getElementById('wath-canvas');
     const cvGl = document.getElementById('wath-gl-canvas');
     if (!cv2d && !cvGl) return;
-    syncCanvasPills();
 
     const ctx2d = cv2d ? cv2d.getContext('2d', { alpha: false }) : null;
-    // Compositor-synced native RGBA8 WebGL2 context:
-    // - alpha: true avoids ANGLE/Mesa RGB emulation & unlocks hardware CCS/DCC fast-clear + Wayland DMA-BUF zero-copy
-    // - desynchronized: false prevents single-buffer overlay-demotion hitches during DOM HUD updates & windowed compositing
+    // Universal WebGL2 context (mobile + desktop):
+    // - alpha: true avoids ANGLE/Mesa RGB emulation & unlocks hardware fast-clear / DMA-BUF zero-copy
+    // - desynchronized: false prevents overlay-demotion hitches across Windows/Linux/macOS/iOS/Android
+    // - failIfMajorPerformanceCaveat: false allows universal fallback; software renderers are detected below
     const gl = cvGl ? cvGl.getContext('webgl2', {
       alpha: true,
       desynchronized: false,
@@ -419,27 +437,50 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       depth: false,
       stencil: false,
       preserveDrawingBuffer: false,
+      failIfMajorPerformanceCaveat: false,
       powerPreference: 'high-performance',
     }) : null;
+    const initGlState = (g) => {
+      g.viewport(0, 0, cvGl.width, cvGl.height);
+      g.clearColor(0.0, 0.0, 0.0, 1.0);
+      g.disable(g.DITHER);
+      g.disable(g.BLEND);
+      g.disable(g.DEPTH_TEST);
+      g.disable(g.STENCIL_TEST);
+      g.disable(g.CULL_FACE);
+      const v = g.createVertexArray();
+      g.bindVertexArray(v);
+      return v;
+    };
     let vao = null;
+    let maxDim = 4096;
     if (gl) {
-      gl.viewport(0, 0, cvGl.width, cvGl.height);
-      gl.clearColor(0.0, 0.0, 0.0, 1.0);
-      gl.disable(gl.DITHER);
-      gl.disable(gl.BLEND);
-      gl.disable(gl.DEPTH_TEST);
-      gl.disable(gl.STENCIL_TEST);
-      gl.disable(gl.CULL_FACE);
-      vao = gl.createVertexArray();
-      gl.bindVertexArray(vao);
+      vao = initGlState(gl);
+      try {
+        const mTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
+        const mRb  = gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) || 4096;
+        const mVp  = gl.getParameter(gl.MAX_VIEWPORT_DIMS) || [4096, 4096];
+        maxDim = Math.max(320, Math.min(mTex, mRb, mVp[0] || 4096, mVp[1] || 4096));
+        // Auto-detect software WebGL renderers (SwiftShader/llvmpipe) to keep low-end/VM browsers smooth
+        const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+        const rend = String((dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)) || '');
+        if (!state.userPickedRes && /SwiftShader|llvmpipe|Software|Basic Render|Subzero/i.test(rend)) {
+          state.res = '0';
+        }
+      } catch (_) {}
+    } else if (state.backend === '1') {
+      // Universal graceful fallback when WebGL2 is unavailable
+      state.backend = '0';
     }
+    syncCanvasPills();
     const stage = {
-      ctx2d, cv2d, gl, cvGl, vao,
+      ctx2d, cv2d, gl, cvGl, vao, maxDim, contextLost: false,
+      invColor: (gl && typeof gl.invalidateFramebuffer === 'function') ? [gl.COLOR] : null,
       glPrograms: new Map(), curProg: null,
       ioBuf: null, ioPtr: -1, ioView: null,
       cpuMsSum: 0, dtBuf: new Float64Array(256), dtSort: new Float64Array(256), dtCount: 0, prevT: 0,
       justCompiled: false,
-      lastBackend: 'athre-gpu', lastW: 0, lastH: 0
+      lastBackend: gl ? 'athre-gpu' : 'cpu', lastW: 0, lastH: 0
     };
     activeStage = stage;
 
@@ -504,10 +545,139 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     window.addEventListener('keydown', onKeyDown, { passive: false });
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', onBlur);
+    // Analog touch joystick & virtual buttons state (independent of canvas look drag for dual-thumb flight!)
+    const touchMove = { x: 0, y: 0, up: 0, down: 0 };
+    const joyEl = document.getElementById('wath-joy');
+    const joyKnob = document.getElementById('wath-joy-knob');
+    if (joyEl && joyKnob) {
+      let joyPtr = -1;
+      const updateJoy = (cx, cy) => {
+        const rect = joyEl.getBoundingClientRect();
+        const maxR = Math.max(20, rect.width * 0.38);
+        let dx = cx - (rect.left + rect.width * 0.5);
+        let dy = cy - (rect.top + rect.height * 0.5);
+        const dist = Math.hypot(dx, dy);
+        if (dist > maxR) { dx = (dx / dist) * maxR; dy = (dy / dist) * maxR; }
+        joyKnob.style.transform = `translate3d(${dx.toFixed(1)}px,${dy.toFixed(1)}px,0)`;
+        const nx = dx / maxR, ny = -dy / maxR;
+        touchMove.x = Math.abs(nx) < 0.12 ? 0 : nx;
+        touchMove.y = Math.abs(ny) < 0.12 ? 0 : ny;
+      };
+      const resetJoy = () => {
+        joyPtr = -1;
+        touchMove.x = 0; touchMove.y = 0;
+        joyKnob.style.transform = 'translate3d(0,0,0)';
+      };
+      joyEl.addEventListener('pointerdown', (e) => {
+        if (state.demo !== '0') return;
+        joyPtr = e.pointerId;
+        try { joyEl.setPointerCapture(e.pointerId); } catch (_) {}
+        takeControl();
+        updateJoy(e.clientX, e.clientY);
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      joyEl.addEventListener('pointermove', (e) => {
+        if (e.pointerId !== joyPtr) return;
+        updateJoy(e.clientX, e.clientY);
+        e.preventDefault();
+      });
+      joyEl.addEventListener('pointerup', (e) => { if (e.pointerId === joyPtr) resetJoy(); });
+      joyEl.addEventListener('pointercancel', (e) => { if (e.pointerId === joyPtr) resetJoy(); });
+    }
+    root.querySelectorAll('[data-wath-fly]').forEach((btn) => {
+      const act = btn.getAttribute('data-wath-fly');
+      if (act === 'reset') {
+        btn.addEventListener('pointerdown', (e) => {
+          keys.clear(); touchMove.x = 0; touchMove.y = 0; touchMove.up = 0; touchMove.down = 0;
+          returnAuto();
+          e.preventDefault(); e.stopPropagation();
+        });
+        return;
+      }
+      const setHold = (on) => {
+        if (act === 'up') touchMove.up = on ? 1 : 0;
+        if (act === 'down') touchMove.down = on ? 1 : 0;
+        btn.classList.toggle('active', on);
+      };
+      btn.addEventListener('pointerdown', (e) => {
+        if (state.demo !== '0') return;
+        try { btn.setPointerCapture(e.pointerId); } catch (_) {}
+        takeControl();
+        setHold(true);
+        e.preventDefault(); e.stopPropagation();
+      });
+      btn.addEventListener('pointerup', () => setHold(false));
+      btn.addEventListener('pointercancel', () => setHold(false));
+    });
+
+    // WebGL2 context-loss recovery (critical for iOS Safari / Android Chrome app switching)
+    let onCtxLost = null, onCtxRestored = null;
+    if (cvGl) {
+      onCtxLost = (e) => {
+        e.preventDefault();
+        stage.contextLost = true;
+        stage.glPrograms.clear();
+        stage.curProg = null;
+        stage.vao = null;
+        if (fpsEl) fpsEl.textContent = 'WebGL2 context paused (restoring on return)...';
+      };
+      onCtxRestored = () => {
+        if (!stage.gl) return;
+        stage.vao = initGlState(stage.gl);
+        stage.glPrograms.clear();
+        stage.curProg = null;
+        stage.contextLost = false;
+        resetFpsWindow();
+        scheduleNext();
+      };
+      cvGl.addEventListener('webglcontextlost', onCtxLost, false);
+      cvGl.addEventListener('webglcontextrestored', onCtxRestored, false);
+    }
+
+    // Battery & thermal auto-pause when tab is backgrounded or canvas is scrolled off-screen
+    let inViewport = true;
+    let visObs = null;
+    const isActiveVisible = () => !document.hidden && inViewport && !stage.contextLost;
+    const scheduleNext = () => {
+      if (!rafId && activeStage === stage && isActiveVisible()) {
+        lastRafT = 0;
+        stage.prevT = 0;
+        rafId = requestAnimationFrame(step);
+      }
+    };
+    const onVisChange = () => {
+      if (document.hidden) {
+        keys.clear(); touchMove.x = 0; touchMove.y = 0; touchMove.up = 0; touchMove.down = 0;
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      } else {
+        resetFpsWindow();
+        scheduleNext();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisChange);
+    const stageWrap = (cvGl || cv2d).closest('.canvas-stage') || cvGl || cv2d;
+    if (typeof IntersectionObserver !== 'undefined' && stageWrap) {
+      visObs = new IntersectionObserver((entries) => {
+        inViewport = entries.some((en) => en.isIntersecting);
+        if (!inViewport) {
+          if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+        } else {
+          resetFpsWindow();
+          scheduleNext();
+        }
+      }, { threshold: 0.02 });
+      visObs.observe(stageWrap);
+    }
+
     stage.cleanupKeys = () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisChange);
+      if (visObs) { visObs.disconnect(); visObs = null; }
+      if (cvGl && onCtxLost) cvGl.removeEventListener('webglcontextlost', onCtxLost);
+      if (cvGl && onCtxRestored) cvGl.removeEventListener('webglcontextrestored', onCtxRestored);
       keys.clear();
     };
 
@@ -516,9 +686,12 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       const ptrs = new Map();
       let pinchD = 0;
       let lastTap = 0;
+      const blockGesture = (e) => { if (state.demo === '0') e.preventDefault(); };
+      cv.addEventListener('gesturestart', blockGesture, { passive: false });
+      cv.addEventListener('gesturechange', blockGesture, { passive: false });
       cv.addEventListener('pointerdown', (e) => {
         if (state.demo !== '0') return;
-        cv.setPointerCapture(e.pointerId);
+        try { cv.setPointerCapture(e.pointerId); } catch (_) {}
         ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
         cv.classList.add('dragging');
         takeControl();
@@ -572,15 +745,17 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     let lastEx = 1e9, lastEy = 1e9, lastEz = 1e9, lastYawM = 1e9, lastPitchM = 1e9;
     let lastRafT = 0;
     const step = (rafTs) => {
+      rafId = 0;
       if ((cvGl && !cvGl.isConnected) && (cv2d && !cv2d.isConnected)) { stopAnim(); return; }
+      if (!isActiveVisible()) return;
       const t0 = performance.now();
       const dtSec = lastRafT ? Math.min(0.05, Math.max(0.001, (rafTs - lastRafT) * 0.001)) : (1 / 60);
       lastRafT = rafTs;
-      // Frame-rate-independent WASD + vertical fly motion
-      if (state.demo === '0' && cam.mode === 1 && keys.size > 0) {
-        const fwdIn = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
-        const strIn = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
-        const upIn  = (keys.has('Space') || keys.has('KeyE') ? 1 : 0) - (keys.has('ShiftLeft') || keys.has('ShiftRight') || keys.has('KeyQ') || keys.has('KeyC') ? 1 : 0);
+      // Frame-rate-independent WASD + dual-thumb Touch Pad fly motion
+      if (state.demo === '0' && cam.mode === 1 && (keys.size > 0 || touchMove.x || touchMove.y || touchMove.up || touchMove.down)) {
+        const fwdIn = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0) + touchMove.y;
+        const strIn = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0) + touchMove.x;
+        const upIn  = (keys.has('Space') || keys.has('KeyE') ? 1 : 0) - (keys.has('ShiftLeft') || keys.has('ShiftRight') || keys.has('KeyQ') || keys.has('KeyC') ? 1 : 0) + (touchMove.up - touchMove.down);
         if (fwdIn || strIn || upIn) {
           const cp = Math.cos(cam.pitch);
           const fx = Math.sin(cam.yaw) * cp, fy = Math.sin(cam.pitch), fz = Math.cos(cam.yaw) * cp;
@@ -590,7 +765,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
           const mz = fz * fwdIn + rz * strIn;
           const ml = Math.hypot(mx, my, mz);
           if (ml > 1e-4) {
-            const sp = (5.4 * dtSec) / ml;
+            const mag = Math.min(1.0, ml);
+            const sp = (5.4 * mag * dtSec) / ml;
             cam.ex += mx * sp;
             cam.ey = clamp(cam.ey + my * sp, 0.24, 18.0);
             cam.ez += mz * sp;
@@ -663,14 +839,22 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
           for (let k = nDt - 1; k >= 0 && sub[k] > 25; k--) hitches++;
         }
         stage.dtCount = 0;
-        if (fpsEl) fpsEl.textContent = `${fps} FPS · ${frameMs.toFixed(1)} ms (p99 ${p99.toFixed(1)} · max ${worst.toFixed(1)} · hitches ${hitches}) · CPU ${cpuMs.toFixed(2)} ms · ${mpix} MPix/s · ${dimTag} · ${modeTag}`;
+        if (fpsEl) {
+          if ((window.innerWidth || 1024) < 640) {
+            const shortDim = (stage.lastW === 3840) ? '4K' : (stage.lastW === 1920) ? '1080p' : (stage.lastW === 1280) ? '720p' : `${stage.lastW}x${stage.lastH}`;
+            const shortMode = stage.lastBackend === 'cpu' ? 'CPU Wasm' : 'ATHRE GPU';
+            fpsEl.textContent = `${fps} FPS · ${frameMs.toFixed(1)} ms · ${hitches} hitches · ${shortDim} · ${shortMode}`;
+          } else {
+            fpsEl.textContent = `${fps} FPS · ${frameMs.toFixed(1)} ms (p99 ${p99.toFixed(1)} · max ${worst.toFixed(1)} · hitches ${hitches}) · CPU ${cpuMs.toFixed(2)} ms · ${mpix} MPix/s · ${dimTag} · ${modeTag}`;
+          }
+        }
         fpsFrames = 0;
         stage.cpuMsSum = 0;
         lastFpsT = now;
       }
-      rafId = requestAnimationFrame(step);
+      if (isActiveVisible()) rafId = requestAnimationFrame(step);
     };
-    rafId = requestAnimationFrame(step);
+    scheduleNext();
   }
 
   function updateHashBox() {
@@ -723,6 +907,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const resBtn = ev.target.closest('[data-wath-res]');
     if (resBtn) {
       state.res = resBtn.getAttribute('data-wath-res');
+      state.userPickedRes = true;
       syncCanvasPills();
       resetFpsWindow();
       return;
@@ -745,6 +930,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     if (act) {
       const a = act.getAttribute('data-wath-action');
       if (a === 'toggle-anim') { cam.animate = !cam.animate; syncCanvasPills(); return; }
+      if (a === 'toggle-pad') { state.touchPad = !state.touchPad; syncCanvasPills(); return; }
       if (a === 'clear-search') { state.query = ''; render(false); return; }
       if (a === 'sieve') {
         const out = document.getElementById('wath-sieve-out');

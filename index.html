@@ -2,8 +2,9 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0b0b0e">
   <title>ATHERIUM / .ath — Powered 100% by WebAtherium (.wath)</title>
   <link rel="icon" type="image/png" href="assets/atherium-logo.png">
   <script>
@@ -14,7 +15,7 @@
   <div id="wath-root"><div style="max-width:960px;margin:64px auto;padding:24px;color:#9494a3;font-size:14px;">Booting <strong>site.wath</strong> (WebAtherium binary container)...</div></div>
   <noscript><div style="max-width:760px;margin:40px auto;padding:20px;border:1px solid #333;">WebAtherium (.wath) requires WebAssembly enabled in your browser.</div></noscript>
   <script type="module">
-    const V = '202612061748';
+    const V = '202612061810';
     const { mountWathApp } = await import('./wath_runtime.js?v=' + V);
     mountWathApp('./site.wath?v=' + V, 'wath-root', 'home').catch((err) => {
       document.getElementById('wath-root').textContent = 'WebAtherium boot error: ' + err;
