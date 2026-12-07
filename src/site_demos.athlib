@@ -566,16 +566,16 @@ fn _build_athre_big_scene(big_sc: int, n_parts: int, noise_lvl: int, tick_m: int
 
     if (need_build != 0) {
         athre_big_init(big_sc);
-        athre_big_set_ground(big_sc, 0.0, 0.56, 0.45);
-        athre_big_set_fog(big_sc, (n_parts <= 256) ? 0.015 : ((n_parts <= 1024) ? 0.011 : 0.0085));
-        athre_big_set_sun(big_sc, 0.58, 0.74, 0.34, 1.0, 0.93, 0.80, 1.55);
-        athre_big_set_sky(big_sc, 0.30, 0.38, 0.54, 0.025, 0.06, 0.18);
+        athre_big_set_ground(big_sc, 0.0, 0.78, 0.45);
+        athre_big_set_fog(big_sc, (n_parts <= 256) ? 0.014 : ((n_parts <= 1024) ? 0.010 : 0.008));
+        athre_big_set_sun(big_sc, 0.58, 0.74, 0.34, 1.0, 0.93, 0.80, 1.65);
+        athre_big_set_sky(big_sc, 0.34, 0.43, 0.60, 0.04, 0.09, 0.24);
 
-        // Hero centerpiece: giant mirror-chrome sphere + obsidian plinth (showcases 1000+ part BVH reflections!)
+        // Hero centerpiece: giant mirror-chrome sphere + polished obsidian plinth
         athre_big_add_sphere(big_sc, 0.0, 2.35, 0.0, 1.55,
                              0.96, 0.98, 1.0, 0.98, 0.03, 1.0, 0.0);
         athre_big_add_box(big_sc, 0.0, 0.38, 0.0, 2.1, 0.38, 2.1,
-                          0.12, 0.15, 0.22, 0.65, 0.18, 0.65, 0.0);
+                          0.14, 0.17, 0.24, 0.72, 0.14, 0.78, 0.0);
 
         let rem: int = n_parts - 2;
         if (rem < 0) { rem = 0; }
@@ -596,67 +596,74 @@ fn _build_athre_big_scene(big_sc: int, n_parts: int, noise_lvl: int, tick_m: int
             let gz: int = i / grid_w;
             let bx: float = ((gx * 1.0 + 0.5) - (grid_w * 0.5)) * step;
             let bz: float = ((gz * 1.0 + 0.5) - (grid_w * 0.5)) * step;
-            // Apply spatial noise jitter + push away from central hero monument
-            let px: float = bx + (r0 - 0.5) * step * (0.35 + nf * 1.65);
-            let pz: float = bz + (r1 - 0.5) * step * (0.35 + nf * 1.65);
-            let dist_c: float = sqrt(px * px + pz * pz);
-            if (dist_c < 3.1) {
-                let ang: float = r0 * 6.2831853;
-                let rr: float = 3.2 + r1 * (field_r - 3.2);
-                px = cos(ang) * rr;
-                pz = sin(ang) * rr;
-                dist_c = rr;
-            }
 
-            // Material palette: chrome, gold, cobalt, emerald, copper, obsidian, ceramic, emissive beacons
+            // Material palette: crisp contrast between mirror metals, glossy ceramics, matte architecture & 3D beacons
             let pal: int = i & 7;
-            let cr: float = 0.90; let cg: float = 0.94; let cb: float = 0.98;
-            let met: float = 0.90; let rgh: float = 0.08; let refl: float = 0.92; let em: float = 0.0;
+            let cr: float = 0.93; let cg: float = 0.96; let cb: float = 1.0;
+            let met: float = 0.96; let rgh: float = 0.04; let refl: float = 0.96; let em: float = 0.0;
             if (pal == 1) {
-                // 24K Gold
-                cr = 1.0; cg = 0.74; cb = 0.24; met = 0.92; rgh = 0.12; refl = 0.88;
+                // 24K Polished Gold
+                cr = 1.0; cg = 0.78; cb = 0.28; met = 0.94; rgh = 0.07; refl = 0.92;
             } else if (pal == 2) {
-                // Cobalt Sapphire
-                cr = 0.16; cg = 0.48; cb = 0.98; met = 0.70; rgh = 0.10; refl = 0.72;
+                // Cobalt Sapphire Metal
+                cr = 0.18; cg = 0.52; cb = 0.98; met = 0.82; rgh = 0.08; refl = 0.84;
             } else if (pal == 3) {
-                // Emerald Ceramic
-                cr = 0.10; cg = 0.80; cb = 0.48; met = 0.35; rgh = 0.18; refl = 0.45;
+                // Glossy Emerald Ceramic (clean dielectric Fresnel clearcoat)
+                cr = 0.10; cg = 0.78; cb = 0.48; met = 0.0; rgh = 0.10; refl = 0.72;
             } else if (pal == 4) {
-                // Brushed Copper
-                cr = 0.94; cg = 0.45; cb = 0.22; met = 0.84; rgh = 0.22; refl = 0.76;
+                // Brushed Satin Copper
+                cr = 0.95; cg = 0.48; cb = 0.24; met = 0.88; rgh = 0.15; refl = 0.82;
             } else if (pal == 5) {
-                // Matte Terracotta / Limestone (exercises matte non-reflective fast path!)
+                // Matte Terracotta
                 cr = 0.78; cg = 0.34; cb = 0.22; met = 0.0; rgh = 0.90; refl = 0.0;
             } else if (pal == 6) {
-                // Dark Obsidian Mirror
-                cr = 0.16; cg = 0.20; cb = 0.28; met = 0.94; rgh = 0.05; refl = 0.95;
+                // Matte Warm Limestone
+                cr = 0.74; cg = 0.76; cb = 0.80; met = 0.0; rgh = 0.86; refl = 0.0;
             } else if (pal == 7) {
-                // Matte Concrete / Titanium OR Emissive Beacon (1 in 16 parts glows!)
                 if ((i & 31) == 7) {
-                    cr = 0.20; cg = 0.88; cb = 1.0; met = 0.0; rgh = 0.20; refl = 0.0; em = 3.2;
+                    // 3D Fresnel Cyan Energy Beacon
+                    cr = 0.22; cg = 0.88; cb = 1.0; met = 0.0; rgh = 0.14; refl = 0.0; em = 2.6;
                 } else if ((i & 31) == 23) {
-                    cr = 1.0; cg = 0.56; cb = 0.16; met = 0.0; rgh = 0.20; refl = 0.0; em = 2.8;
+                    // 3D Fresnel Warm Amber Beacon
+                    cr = 1.0; cg = 0.56; cb = 0.18; met = 0.0; rgh = 0.14; refl = 0.0; em = 2.4;
                 } else {
-                    cr = 0.74; cg = 0.78; cb = 0.84; met = 0.15; rgh = 0.82; refl = 0.0;
+                    // Architectural Matte Slate
+                    cr = 0.24; cg = 0.28; cb = 0.36; met = 0.0; rgh = 0.88; refl = 0.0;
                 }
             }
 
             let base_sz: float = (n_parts <= 256) ? 0.42 : ((n_parts <= 1024) ? 0.34 : ((n_parts <= 2048) ? 0.30 : 0.26));
-            let wave_y: float = (sin(px * 0.38) * cos(pz * 0.38) + 1.0) * (0.45 + nf * 1.40);
-            let chaos_y: float = r2 * r2 * nf * 4.2;
+            let rad: float = base_sz * (0.55 + r3 * (0.55 + nf * 0.42));
+            if (em > 0.0) { rad = base_sz * (0.58 + r3 * 0.22); }
+            // Cell-bounded jitter eliminates ugly overlapping clip-soup across all noise levels!
+            let max_j: float = step * 0.44 - rad;
+            if (max_j < 0.0) { max_j = 0.0; }
+            let px: float = bx + (r0 - 0.5) * 2.0 * max_j * (0.35 + nf * 0.65);
+            let pz: float = bz + (r1 - 0.5) * 2.0 * max_j * (0.35 + nf * 0.65);
+            let dist_c: float = sqrt(px * px + pz * pz);
+            if (dist_c < 3.4) {
+                let ang: float = r0 * 6.2831853;
+                let rr: float = 3.6 + r1 * (field_r - 3.6);
+                px = cos(ang) * rr;
+                pz = sin(ang) * rr;
+            }
+
+            let wave_y: float = (sin(px * 0.38) * cos(pz * 0.38) + 1.0) * (0.42 + nf * 1.25);
+            let chaos_y: float = r2 * r2 * nf * 3.8;
 
             if ((i % 3) != 0) {
-                // Analytical Sphere
-                let rad: float = base_sz * (0.55 + r3 * (0.65 + nf * 0.85));
                 let py: float = rad + wave_y * 0.45 + chaos_y;
                 athre_big_add_sphere(big_sc, px, py, pz, rad, cr, cg, cb, met, rgh, refl, em);
             } else {
-                // Analytical Box / Architectural Pillar
-                let hx: float = base_sz * (0.55 + r3 * (0.60 + nf * 0.55));
-                let hz: float = base_sz * (0.55 + r4 * (0.60 + nf * 0.55));
-                let hy: float = base_sz * (0.75 + r5 * (1.20 + nf * 2.80));
-                let py: float = hy + ((noise_lvl == 2 && r2 > 0.72) ? (r2 * 2.2) : 0.0);
-                athre_big_add_box(big_sc, px, py, pz, hx, hy, hz, cr, cg, cb, met, rgh, refl, em);
+                let hx: float = rad * 0.84;
+                let hz: float = rad * 0.84;
+                let hy: float = base_sz * (0.75 + r5 * (1.15 + nf * 2.50));
+                let py: float = hy + ((noise_lvl == 2 && r2 > 0.78) ? (r2 * 2.0) : 0.0);
+                // Keep architectural towers solid & satin-metallic so flat walls never camouflage into the sky
+                let b_met: float = (met > 0.50) ? 0.42 : met;
+                let b_rgh: float = (rgh < 0.22) ? 0.24 : rgh;
+                let b_refl: float = (refl > 0.42) ? 0.42 : refl;
+                athre_big_add_box(big_sc, px, py, pz, hx, hy, hz, cr, cg, cb, b_met, b_rgh, b_refl, em);
             }
         }
         athre_big_build_bvh(big_sc);
@@ -665,19 +672,17 @@ fn _build_athre_big_scene(big_sc: int, n_parts: int, noise_lvl: int, tick_m: int
         store32(meta + 12, noise_lvl);
         store64(meta + 16, tick_m);
     } else if (anim_on != 0 && tick_m != load64(meta + 16)) {
-        // Live animated wave turbulence across parts when "Animate scene while flying" is ON!
+        // Live animated wave turbulence across parts (zero-copy direct update + 0.15ms DDA rebuild!)
         let n_cur: int = load32(big_sc + 260);
-        let raw_base: int = big_sc + 233472;
-        // Animate hero chrome sphere + wave-bob every 4th part for lively motion!
+        let prim_base: int = big_sc + 99328;
         athre_big_move_prim(big_sc, 0, 0.0, 2.35 + sin(t * 1.8) * 0.35, 0.0);
         let amp: float = 0.20 + nf * 0.55;
         for (let i: int = 2; i < n_cur; i += 4) {
-            let p: int = raw_base + i * 32;
+            let p: int = prim_base + i * 32;
             let px: float = load_f32(p + 0);
             let pz: float = load_f32(p + 8);
-            let r0: float = load_f32(p + 12);
-            let is_b: int = (load32(p + 28) >> 24) & 1;
-            let min_y: float = (is_b != 0) ? load_f32(p + 16) : r0;
+            let p3: float = load_f32(p + 12);
+            let min_y: float = (p3 < 0.0) ? load_f32(p + 16) : p3;
             let wy: float = min_y + (sin(t * 2.2 + px * 0.45 + pz * 0.35) + 1.0) * amp;
             store_f32(p + 4, wy);
         }

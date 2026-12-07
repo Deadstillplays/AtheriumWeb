@@ -567,8 +567,8 @@ export async function loadWath(url) {
             curStage.curVao = curStage.tileVao;
           }
           gl.bindBuffer(gl.ARRAY_BUFFER, curStage.tileVbo);
-          if (isFirst || curStage.tileOff + count > curStage.tileCap) {
-            if (count > curStage.tileCap) curStage.tileCap = count * 2;
+          if (curStage.tileOff + count > curStage.tileCap) {
+            if (count * 2 > curStage.tileCap) curStage.tileCap = count * 2;
             gl.bufferData(gl.ARRAY_BUFFER, curStage.tileCap * 24, gl.STREAM_DRAW);
             curStage.tileOff = 0;
           }
@@ -1029,7 +1029,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       const v = g.createVertexArray();
       const tv = g.createVertexArray();
       const tb = g.createBuffer();
-      const tcap = 1024;
+      const tcap = 16384;
       g.bindVertexArray(tv);
       g.bindBuffer(g.ARRAY_BUFFER, tb);
       g.bufferData(g.ARRAY_BUFFER, tcap * 24, g.STREAM_DRAW);
@@ -1042,7 +1042,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       g.bindVertexArray(v);
       return { vao: v, tileVao: tv, tileVbo: tb, tileCap: tcap };
     };
-    let vao = null, tileVao = null, tileVbo = null, tileCap = 1024;
+    let vao = null, tileVao = null, tileVbo = null, tileCap = 16384;
     let maxDim = 4096;
     let timerExt = null;
     if (gl) {
@@ -1672,7 +1672,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
                      : (stage.lastW === 1280) ? '1280x720 (720p)'
                      : `${stage.lastW}x${stage.lastH}`;
         const llTag = useReflex3D ? ' · Reflex' : '';
-        const partsTag = (state.demo === '0' && Number(state.parts) > 15) ? ` · ${state.parts} parts (BVH+VisBuf)` : '';
+        const partsTag = (state.demo === '0' && Number(state.parts) > 15) ? ` · ${state.parts} parts (32x32 DDA)` : '';
         const gpuTag = (rf.hasRealTimer && stage.lastBackend === 'athre-gpu') ? ` · GPU ${rf.realGpuMs.toFixed(1)} ms` : '';
         const modeTag = stage.lastBackend === 'athre-gpu'
           ? `ATHRE GPU (.athbin -> GLSL ES 3.00)${partsTag}${llTag}`

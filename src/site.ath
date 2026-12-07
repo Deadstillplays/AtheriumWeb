@@ -272,7 +272,7 @@ fn render_wath_live(demo_id: int, meta_p: int, meta_l: int) {
     print("    </div>\n");
     print("    <div class=\"cat-pills\" id=\"wath-scale-row\">\n");
     print("      <button type=\"button\" class=\"cat-pill active\" data-wath-parts=\"15\" title=\"15-part showcase (CPU-tiled 6-shader raycaster)\">15 Parts</button>\n");
-    print("      <button type=\"button\" class=\"cat-pill\" data-wath-parts=\"256\" title=\"256 analytical PBR parts (Deferred VisBuf + 2048^2 Sun PCF + Quantized Rope-BVH)\">256 Parts</button>\n");
+    print("      <button type=\"button\" class=\"cat-pill\" data-wath-parts=\"256\" title=\"256 analytical PBR parts (Deferred VisBuf + 2048^2 Sun PCF + 32x32 Spatial DDA Grid)\">256 Parts</button>\n");
     print("      <button type=\"button\" class=\"cat-pill\" data-wath-parts=\"1024\" title=\"1,024 analytical PBR parts at native 4K UHD\">1024 Parts</button>\n");
     print("      <button type=\"button\" class=\"cat-pill\" data-wath-parts=\"2048\" title=\"2,048 analytical PBR parts at native 4K UHD\">2048 Parts</button>\n");
     print("      <button type=\"button\" class=\"cat-pill\" data-wath-parts=\"4000\" title=\"4,000 analytical PBR parts stress test\">4000 Parts</button>\n");
