@@ -352,6 +352,7 @@ export async function loadWath(url) {
         }
         // SYS_GPU_SET_BUF (0xA8): Generic RGBA32F GPU buffer texture upload (TEXTURE0 -> u_gbuf)
         //   R0=ptr, R1=n_vec4 (width=1024 texels, rows=ceil(n_vec4/1024))
+        //   Triple-buffered texture ring prevents in-flight GPU read-vs-write stalls during live animation!
         if (id === 0xA8) {
           if (!curStage || !curStage.gl || curStage.contextLost) return -1n;
           const ptr = Number(r0) >>> 0;
@@ -361,10 +362,12 @@ export async function loadWath(url) {
           const gl = curStage.gl;
           if (gl.isContextLost && gl.isContextLost()) { curStage.contextLost = true; return -1n; }
           const rows = (nVec4 + 1023) >> 10;
+          const slot = curStage.gbufIdx = (curStage.gbufIdx + 1) % 3;
           gl.activeTexture(gl.TEXTURE0);
-          if (!curStage.gbufTex || rows > curStage.gbufRows) {
-            if (curStage.gbufTex) gl.deleteTexture(curStage.gbufTex);
-            const tex = gl.createTexture();
+          let tex = curStage.gbufRing[slot];
+          if (!tex || rows > curStage.gbufRows[slot]) {
+            if (tex) gl.deleteTexture(tex);
+            tex = gl.createTexture();
             gl.bindTexture(gl.TEXTURE_2D, tex);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
@@ -372,10 +375,10 @@ export async function loadWath(url) {
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
             const allocRows = Math.max(rows, 16);
             gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, 1024, allocRows);
-            curStage.gbufTex = tex;
-            curStage.gbufRows = allocRows;
+            curStage.gbufRing[slot] = tex;
+            curStage.gbufRows[slot] = allocRows;
           } else {
-            gl.bindTexture(gl.TEXTURE_2D, curStage.gbufTex);
+            gl.bindTexture(gl.TEXTURE_2D, tex);
           }
           const fLen = nVec4 * 4;
           if (!curStage.gbufView || curStage.gbufBuf !== memBuf || curStage.gbufPtr !== ptr || curStage.gbufLen !== fLen) {
@@ -577,10 +580,19 @@ export async function loadWath(url) {
             gl.bindVertexArray(curStage.tileVao);
             curStage.curVao = curStage.tileVao;
           }
-          gl.bindBuffer(gl.ARRAY_BUFFER, curStage.tileVbo);
+          const curVbo = curStage.tileVbos[curStage.tileSlot];
+          gl.bindBuffer(gl.ARRAY_BUFFER, curVbo);
           if (curStage.tileOff + count > curStage.tileCap) {
-            if (count * 2 > curStage.tileCap) curStage.tileCap = count * 2;
-            gl.bufferData(gl.ARRAY_BUFFER, curStage.tileCap * 24, gl.STREAM_DRAW);
+            if (count * 2 > curStage.tileCap) {
+              curStage.tileCap = count * 2;
+              for (let s = 0; s < curStage.tileVbos.length; s++) {
+                gl.bindBuffer(gl.ARRAY_BUFFER, curStage.tileVbos[s]);
+                gl.bufferData(gl.ARRAY_BUFFER, curStage.tileCap * 24, gl.STREAM_DRAW);
+              }
+              gl.bindBuffer(gl.ARRAY_BUFFER, curVbo);
+            } else {
+              gl.bufferData(gl.ARRAY_BUFFER, curStage.tileCap * 24, gl.STREAM_DRAW);
+            }
             curStage.tileOff = 0;
           }
           const byteOff = curStage.tileOff * 24;
@@ -914,7 +926,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     lowLatency: true, // Direct zero-copy WebGL2 Reflex + raw unadjusted Pointer Lock camera
     touchPad: isCoarsePointer,
     theme: (() => { try { return localStorage.getItem('ath_theme') || 'auto'; } catch (_) { return 'auto'; } })(),
-    hashInput: 'Atherium v0.30.0',
+    hashInput: 'Atherium v0.31.0',
   };
   applyTheme(state.theme);
 
@@ -944,13 +956,19 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         if (activeStage.reflex && activeStage.reflex.syncs) {
           while (activeStage.reflex.syncs.length > 0) gl.deleteSync(activeStage.reflex.syncs.pop());
         }
-        if (activeStage.gbufTex) gl.deleteTexture(activeStage.gbufTex);
+        if (activeStage.gbufRing) {
+          for (const t of activeStage.gbufRing) if (t) gl.deleteTexture(t);
+          activeStage.gbufRing = [null, null, null];
+        }
         if (activeStage.visTex) gl.deleteTexture(activeStage.visTex);
         if (activeStage.visDrb) gl.deleteRenderbuffer(activeStage.visDrb);
         if (activeStage.visFbo) gl.deleteFramebuffer(activeStage.visFbo);
         if (activeStage.smapTex) gl.deleteTexture(activeStage.smapTex);
         if (activeStage.sunFbo) gl.deleteFramebuffer(activeStage.sunFbo);
-        if (activeStage.tileVbo) gl.deleteBuffer(activeStage.tileVbo);
+        if (activeStage.tileVbos) {
+          for (const b of activeStage.tileVbos) if (b) gl.deleteBuffer(b);
+          activeStage.tileVbos = [];
+        }
         if (activeStage.tileVao) gl.deleteVertexArray(activeStage.tileVao);
         if (activeStage.vao) gl.deleteVertexArray(activeStage.vao);
         for (const e of activeStage.glPrograms.values()) {
@@ -1043,11 +1061,14 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       g.disable(g.CULL_FACE);
       const v = g.createVertexArray();
       const tv = g.createVertexArray();
-      const tb = g.createBuffer();
-      const tcap = 16384;
+      const tcap = 32768;
+      const tbs = [g.createBuffer(), g.createBuffer(), g.createBuffer()];
       g.bindVertexArray(tv);
-      g.bindBuffer(g.ARRAY_BUFFER, tb);
-      g.bufferData(g.ARRAY_BUFFER, tcap * 24, g.STREAM_DRAW);
+      for (let s = 0; s < 3; s++) {
+        g.bindBuffer(g.ARRAY_BUFFER, tbs[s]);
+        g.bufferData(g.ARRAY_BUFFER, tcap * 24, g.STREAM_DRAW);
+      }
+      g.bindBuffer(g.ARRAY_BUFFER, tbs[0]);
       g.enableVertexAttribArray(0);
       g.vertexAttribPointer(0, 4, g.FLOAT, false, 24, 0);
       g.vertexAttribDivisor(0, 1);
@@ -1055,14 +1076,14 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       g.vertexAttribIPointer(1, 2, g.UNSIGNED_INT, 24, 16);
       g.vertexAttribDivisor(1, 1);
       g.bindVertexArray(v);
-      return { vao: v, tileVao: tv, tileVbo: tb, tileCap: tcap };
+      return { vao: v, tileVao: tv, tileVbos: tbs, tileCap: tcap };
     };
-    let vao = null, tileVao = null, tileVbo = null, tileCap = 16384;
+    let vao = null, tileVao = null, tileVbos = [], tileCap = 32768;
     let maxDim = 4096;
     let timerExt = null;
     if (gl) {
       const gs = initGlState(gl);
-      vao = gs.vao; tileVao = gs.tileVao; tileVbo = gs.tileVbo; tileCap = gs.tileCap;
+      vao = gs.vao; tileVao = gs.tileVao; tileVbos = gs.tileVbos; tileCap = gs.tileCap;
       try { timerExt = gl.getExtension('EXT_disjoint_timer_query_webgl2'); } catch (_) {}
       try {
         const mTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
@@ -1083,8 +1104,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     syncCanvasPills();
     const isMobileTbdr = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
     const stage = {
-      ctx2d, cv2d, gl, cvGl, vao, tileVao, tileVbo, tileCap, tileOff: 0, curVao: vao, ioGen: 0, maxDim, contextLost: false,
-      curTarget: 0, gbufTex: null, gbufRows: 0, gbufBuf: null, gbufPtr: -1, gbufLen: 0, gbufView: null,
+      ctx2d, cv2d, gl, cvGl, vao, tileVao, tileVbos, tileSlot: 0, tileCap, tileOff: 0, curVao: vao, ioGen: 0, maxDim, contextLost: false,
+      curTarget: 0, gbufRing: [null, null, null], gbufRows: [0, 0, 0], gbufIdx: 2, gbufBuf: null, gbufPtr: -1, gbufLen: 0, gbufView: null,
       visFbo: null, visTex: null, visDrb: null, visW: 0, visH: 0, zeroU4: new Uint32Array(4),
       sunFbo: null, smapTex: null, sunW: 0, sunH: 0,
       timerExt, timerPool: [], timerPending: [], timerScheduled: false, frameSeq: 0,
@@ -1115,8 +1136,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         const t = frameTick * 0.025;
         const np = Number(state.parts) || 15;
         if (np > 15) {
-          const orbR = np <= 256 ? 13.0 : (np <= 1024 ? 18.0 : (np <= 2048 ? 22.0 : 26.0));
-          const orbY = np <= 256 ? 4.4  : (np <= 1024 ? 5.8  : (np <= 2048 ? 7.0  : 8.4));
+          const orbR = np <= 256 ? 13.0 : (np <= 1024 ? 18.0 : (np <= 2048 ? 22.0 : (np <= 4000 ? 26.0 : 31.0)));
+          const orbY = np <= 256 ? 4.4  : (np <= 1024 ? 5.8  : (np <= 2048 ? 7.0  : (np <= 4000 ? 8.4  : 10.2)));
           cam.ex = Math.sin(t * 0.36) * orbR;
           cam.ey = orbY + Math.sin(t * 0.28) * 1.6;
           cam.ez = Math.cos(t * 0.36) * orbR;
@@ -1257,11 +1278,12 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         stage.curProg = null;
         stage.vao = null;
         stage.tileVao = null;
-        stage.tileVbo = null;
+        stage.tileVbos = [];
+        stage.tileSlot = 0;
         stage.curVao = null;
         stage.tileOff = 0;
         stage.curTarget = 0;
-        stage.gbufTex = null; stage.gbufRows = 0;
+        stage.gbufRing = [null, null, null]; stage.gbufRows = [0, 0, 0]; stage.gbufIdx = 2;
         stage.visFbo = null; stage.visTex = null; stage.visDrb = null; stage.visW = 0; stage.visH = 0;
         stage.sunFbo = null; stage.smapTex = null; stage.sunW = 0; stage.sunH = 0;
         stage.reflex.syncs.length = 0;
@@ -1272,7 +1294,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         const gs = initGlState(stage.gl);
         stage.vao = gs.vao;
         stage.tileVao = gs.tileVao;
-        stage.tileVbo = gs.tileVbo;
+        stage.tileVbos = gs.tileVbos;
+        stage.tileSlot = 0;
         stage.tileCap = gs.tileCap;
         stage.curVao = gs.vao;
         stage.tileOff = 0;
@@ -1561,7 +1584,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       let checkedDisjoint = false, disjoint = false;
       while (stage.timerPending.length > 0) {
         const item = stage.timerPending[0];
-        if (stage.frameSeq - item.frame < 3) break;
+        if (stage.frameSeq - item.frame < 6) break;
         const q = item.q;
         if (!g.getQueryParameter(q, g.QUERY_RESULT_AVAILABLE)) break;
         if (!checkedDisjoint) {
@@ -1584,7 +1607,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const invokeTimed3D = () => {
       const g = stage.gl, ext = stage.timerExt;
       const seq = stage.frameSeq++;
-      const sampleThis = ((seq % 40) === 0);
+      const sampleThis = ((seq % 60) === 0);
       if (sampleThis && g && ext && !stage.contextLost && stage.timerPending.length < 2) {
         const q = stage.timerPool.length > 0 ? stage.timerPool.pop() : g.createQuery();
         g.beginQuery(ext.TIME_ELAPSED_EXT, q);
@@ -1615,8 +1638,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         cam.mode = 1;
         cam.spinT += dtSec;
         const np = Number(state.parts) || 15;
-        const baseR = np <= 15 ? 6.8 : (np <= 256 ? 9.5 : (np <= 1024 ? 13.0 : (np <= 2048 ? 16.0 : 19.0)));
-        const baseY = np <= 15 ? 2.4 : (np <= 256 ? 3.8 : (np <= 1024 ? 4.8  : (np <= 2048 ? 5.8  : 6.8)));
+        const baseR = np <= 15 ? 6.8 : (np <= 256 ? 9.5 : (np <= 1024 ? 13.0 : (np <= 2048 ? 16.0 : (np <= 4000 ? 19.0 : 23.0))));
+        const baseY = np <= 15 ? 2.4 : (np <= 256 ? 3.8 : (np <= 1024 ? 4.8  : (np <= 2048 ? 5.8  : (np <= 4000 ? 6.8  : 8.2))));
         const r = baseR * (0.72 + 0.24 * Math.sin(cam.spinT * 0.65));
         const orbA = cam.spinT * 0.55;
         cam.ex = Math.sin(orbA) * r;
@@ -1656,6 +1679,10 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       const rf = stage.reflex;
 
       stage.justCompiled = false;
+      if (stage.tileVbos && stage.tileVbos.length > 0) {
+        stage.tileSlot = (stage.tileSlot + 1) % stage.tileVbos.length;
+        stage.tileOff = 0;
+      }
       frameArgs[1] = state.demo;
       const activeTick = isPaused3d ? cam.frozenTick : frameTick;
       frameArgs[2] = Math.round(activeTick * 1000);

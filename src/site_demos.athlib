@@ -564,12 +564,12 @@ fn _build_athre_big_scene(big_sc: int, n_parts: int, noise_lvl: int, tick_m: int
     }
 
     let nf: float = (noise_lvl == 0) ? 0.18 : ((noise_lvl == 1) ? 0.60 : 1.00);
-    let field_r: float = (n_parts <= 256) ? 10.5 : ((n_parts <= 1024) ? 15.5 : ((n_parts <= 2048) ? 19.5 : 23.5));
+    let field_r: float = (n_parts <= 256) ? 10.5 : ((n_parts <= 1024) ? 15.5 : ((n_parts <= 2048) ? 19.5 : ((n_parts <= 4000) ? 23.5 : 29.0)));
 
     if (need_build != 0) {
         athre_big_init(big_sc);
         athre_big_set_ground(big_sc, 0.0, 0.78, 0.45);
-        athre_big_set_fog(big_sc, (n_parts <= 256) ? 0.014 : ((n_parts <= 1024) ? 0.010 : 0.008));
+        athre_big_set_fog(big_sc, (n_parts <= 256) ? 0.014 : ((n_parts <= 1024) ? 0.010 : ((n_parts <= 4000) ? 0.008 : 0.0065)));
         athre_big_set_sun(big_sc, 0.58, 0.74, 0.34, 1.0, 0.93, 0.80, 1.65);
         athre_big_set_sky(big_sc, 0.34, 0.43, 0.60, 0.04, 0.09, 0.24);
 
@@ -634,7 +634,7 @@ fn _build_athre_big_scene(big_sc: int, n_parts: int, noise_lvl: int, tick_m: int
                 }
             }
 
-            let base_sz: float = (n_parts <= 256) ? 0.42 : ((n_parts <= 1024) ? 0.34 : ((n_parts <= 2048) ? 0.30 : 0.26));
+            let base_sz: float = (n_parts <= 256) ? 0.42 : ((n_parts <= 1024) ? 0.34 : ((n_parts <= 2048) ? 0.30 : ((n_parts <= 4000) ? 0.26 : 0.23)));
             let rad: float = base_sz * (0.55 + r3 * (0.55 + nf * 0.42));
             if (em > 0.0) { rad = base_sz * (0.58 + r3 * 0.22); }
             // Cell-bounded jitter eliminates ugly overlapping clip-soup across all noise levels!
@@ -680,10 +680,10 @@ fn _build_athre_big_scene(big_sc: int, n_parts: int, noise_lvl: int, tick_m: int
         store64(meta + 16, tick_m);
         store64(meta + 24, tick_m);
     } else if (anim_on != 0 && tick_m != load64(meta + 16)) {
-        // Live animated wave turbulence across parts + rotating 3D OBBs!
+        // Live animated wave turbulence across parts + rotating 3D OBBs (O(N) Y-bounds refresh, ZERO BVH/EDT rebuild!)
         let n_cur: int = load32(big_sc + 260);
         let prim_base: int = athre_big_prim_base(big_sc);
-        athre_big_move_prim(big_sc, 0, 0.0, 2.35 + sin(t * 1.8) * 0.35, 0.0);
+        store_f32(prim_base + 4, 2.35 + sin(t * 1.8) * 0.35);
         let amp: float = 0.20 + nf * 0.55;
         for (let i: int = 2; i < n_cur; i += 4) {
             let p: int = prim_base + i * 32;
@@ -695,7 +695,7 @@ fn _build_athre_big_scene(big_sc: int, n_parts: int, noise_lvl: int, tick_m: int
             store_f32(p + 4, wy);
         }
         athre_big_set_rot(big_sc, t * 0.95, 0.0 - t * 1.35);
-        athre_big_mark_dirty(big_sc);
+        athre_big_update_y_bounds(big_sc);
         store64(meta + 16, tick_m);
         store64(meta + 24, tick_m);
     } else if (tick_m != load64(meta + 24)) {
@@ -723,8 +723,8 @@ fn _build_athre_big_scene(big_sc: int, n_parts: int, noise_lvl: int, tick_m: int
         let fz: float = cos(yaw) * cp;
         athre_big_set_camera(big_sc, ex, ey, ez, ex + fx, ey + fy, ez + fz, 54.0, aspect);
     } else {
-        let orb_r: float = (n_parts <= 256) ? 13.0 : ((n_parts <= 1024) ? 18.0 : ((n_parts <= 2048) ? 22.0 : 26.0));
-        let orb_y: float = (n_parts <= 256) ? 4.4  : ((n_parts <= 1024) ? 5.8  : ((n_parts <= 2048) ? 7.0  : 8.4));
+        let orb_r: float = (n_parts <= 256) ? 13.0 : ((n_parts <= 1024) ? 18.0 : ((n_parts <= 2048) ? 22.0 : ((n_parts <= 4000) ? 26.0 : 31.0)));
+        let orb_y: float = (n_parts <= 256) ? 4.4  : ((n_parts <= 1024) ? 5.8  : ((n_parts <= 2048) ? 7.0  : ((n_parts <= 4000) ? 8.4  : 10.2)));
         let cam_x: float = sin(t * 0.36) * orb_r;
         let cam_z: float = cos(t * 0.36) * orb_r;
         let cam_y: float = orb_y + sin(t * 0.28) * 1.6;
@@ -737,7 +737,7 @@ fn render_wath_frame(demo_id: int, tick_m: int, res_mode: int, use_gpu: int, cam
                      ex_mm: int, ey_mm: int, ez_mm: int, yaw_m: int, pitch_m: int,
                      parts_cnt: int, noise_lvl: int) {
     let sc: int = heap_base() + 1048576; // 1 KiB Smart I/O scene block at 1 MiB
-    let big_sc: int = heap_base() + 2621440; // 536 KiB Big-Scene Engine buffer at 2.5 MiB
+    let big_sc: int = heap_base() + 2621440; // 1.1 MiB Big-Scene Engine buffer (up to 8,192 parts) at 2.5 MiB
     let tick_i: int = tick_m / 1000;
     if (use_gpu == 1) {
         let gw: int = (res_mode == 3) ? 3840 : ((res_mode == 2) ? 1920 : ((res_mode == 1) ? 1280 : 320));
