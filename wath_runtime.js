@@ -405,6 +405,10 @@ export async function loadWath(url) {
           const gl = curStage.gl;
           if (gl.isContextLost && gl.isContextLost()) { curStage.contextLost = true; return -1n; }
           if (tgt === 0) {
+            if (curStage.curTarget === 0 && curStage.lastW === w && curStage.lastH === h &&
+                curStage.cvGl.width === w && curStage.cvGl.height === h) {
+              return 0n;
+            }
             gl.bindFramebuffer(gl.FRAMEBUFFER, null);
             gl.disable(gl.DEPTH_TEST);
             gl.depthMask(false);
@@ -1539,7 +1543,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       let checkedDisjoint = false, disjoint = false;
       while (stage.timerPending.length > 0) {
         const item = stage.timerPending[0];
-        if (stage.frameSeq - item.frame < 3) break;
+        if (stage.frameSeq - item.frame < 4) break;
         const q = item.q;
         if (!g.getQueryParameter(q, g.QUERY_RESULT_AVAILABLE)) break;
         if (!checkedDisjoint) {
@@ -1551,7 +1555,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
           const ns = g.getQueryParameter(q, g.QUERY_RESULT);
           if (ns > 0 && ns < 200e6) {
             const ms = ns * 1e-6;
-            rf.realGpuMs = rf.hasRealTimer ? (rf.realGpuMs * 0.70 + ms * 0.30) : ms;
+            rf.realGpuMs = rf.hasRealTimer ? (rf.realGpuMs * 0.55 + ms * 0.45) : ms;
             rf.hasRealTimer = true;
           }
         }
@@ -1562,7 +1566,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const invokeTimed3D = () => {
       const g = stage.gl, ext = stage.timerExt;
       const seq = stage.frameSeq++;
-      const sampleThis = ((seq & 15) === 0);
+      const sampleThis = ((seq % 24) === 0);
       if (sampleThis && g && ext && !stage.contextLost && stage.timerPending.length < 2) {
         const q = stage.timerPool.length > 0 ? stage.timerPool.pop() : g.createQuery();
         g.beginQuery(ext.TIME_ELAPSED_EXT, q);
@@ -1672,7 +1676,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
                      : (stage.lastW === 1280) ? '1280x720 (720p)'
                      : `${stage.lastW}x${stage.lastH}`;
         const llTag = useReflex3D ? ' · Reflex' : '';
-        const partsTag = (state.demo === '0' && Number(state.parts) > 15) ? ` · ${state.parts} parts (32x32 DDA)` : '';
+        const np = Number(state.parts) || 15;
+        const partsTag = (state.demo === '0' && np > 15) ? ` · ${np} parts (${np > 512 ? '64x64' : '32x32'} DDA · 3-Bounce)` : '';
         const gpuTag = (rf.hasRealTimer && stage.lastBackend === 'athre-gpu') ? ` · GPU ${rf.realGpuMs.toFixed(1)} ms` : '';
         const modeTag = stage.lastBackend === 'athre-gpu'
           ? `ATHRE GPU (.athbin -> GLSL ES 3.00)${partsTag}${llTag}`

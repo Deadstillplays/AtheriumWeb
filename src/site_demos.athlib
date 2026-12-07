@@ -571,11 +571,11 @@ fn _build_athre_big_scene(big_sc: int, n_parts: int, noise_lvl: int, tick_m: int
         athre_big_set_sun(big_sc, 0.58, 0.74, 0.34, 1.0, 0.93, 0.80, 1.65);
         athre_big_set_sky(big_sc, 0.34, 0.43, 0.60, 0.04, 0.09, 0.24);
 
-        // Hero centerpiece: giant mirror-chrome sphere + polished obsidian plinth
+        // Hero centerpiece: giant mirror-chrome sphere + polished black obsidian mirror plinth
         athre_big_add_sphere(big_sc, 0.0, 2.35, 0.0, 1.55,
                              0.96, 0.98, 1.0, 0.98, 0.03, 1.0, 0.0);
         athre_big_add_box(big_sc, 0.0, 0.38, 0.0, 2.1, 0.38, 2.1,
-                          0.14, 0.17, 0.24, 0.72, 0.14, 0.78, 0.0);
+                          0.07, 0.09, 0.14, 0.0, 0.04, 0.92, 0.0);
 
         let rem: int = n_parts - 2;
         if (rem < 0) { rem = 0; }
@@ -674,7 +674,7 @@ fn _build_athre_big_scene(big_sc: int, n_parts: int, noise_lvl: int, tick_m: int
     } else if (anim_on != 0 && tick_m != load64(meta + 16)) {
         // Live animated wave turbulence across parts (zero-copy direct update + 0.15ms DDA rebuild!)
         let n_cur: int = load32(big_sc + 260);
-        let prim_base: int = big_sc + 99328;
+        let prim_base: int = athre_big_prim_base(big_sc);
         athre_big_move_prim(big_sc, 0, 0.0, 2.35 + sin(t * 1.8) * 0.35, 0.0);
         let amp: float = 0.20 + nf * 0.55;
         for (let i: int = 2; i < n_cur; i += 4) {
