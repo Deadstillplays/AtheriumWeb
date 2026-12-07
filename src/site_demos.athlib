@@ -549,7 +549,7 @@ fn render_wath_frame(demo_id: int, tick_m: int, res_mode: int, use_gpu: int, cam
         let gh: int = (res_mode == 3) ? 2160 : ((res_mode == 2) ? 1080 : ((res_mode == 1) ? 720  : 180));
         if (demo_id == 0) {
             _build_athre_3d_scene(sc, tick_m, cam_mode, ex_mm, ey_mm, ez_mm, yaw_m, pitch_m);
-            if (athre_render_3d_gpu(sc, gw, gh) == 0) { return; }
+            if (athre_render_3d_tiled_gpu(sc, sc + 4096, gw, gh) == 0) { return; }
         } else if (demo_id == 1) {
             _build_athre_2d_scene(sc, tick_m);
             if (athre_render_2d_gpu(sc, gw, gh) == 0) { return; }
