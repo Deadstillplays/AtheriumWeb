@@ -95,7 +95,7 @@ fn emit_styles() {
     print(".canvas-stage{background:var(--bg-code);border:1px solid var(--border-card);border-radius:8px;padding:clamp(8px,1.8vw,16px);text-align:center;contain:layout style;}\n");
     print(".canvas-wrap{position:relative;width:100%;max-width:960px;margin:0 auto;}\n");
     print("#wath-gl-canvas,#wath-canvas{width:100%;height:auto;aspect-ratio:16/9;background:#000;display:block;margin:0 auto;}\n");
-    print("#wath-gl-canvas{image-rendering:auto;border:0;border-radius:0;contain:strict;transform:translateZ(0);touch-action:none;cursor:grab;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;}\n");
+    print("#wath-gl-canvas{image-rendering:auto;border:0;border-radius:0;contain:strict;will-change:transform;transform:translateZ(0);touch-action:none;cursor:grab;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;}\n");
     print("#wath-gl-canvas.dragging{cursor:grabbing;}\n");
     print(".touch-pad{display:none;position:absolute;inset:0;pointer-events:none;z-index:4;padding:12px;align-items:flex-end;justify-content:space-between;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;}\n");
     print(".touch-pad.touch-on{display:flex;}\n");

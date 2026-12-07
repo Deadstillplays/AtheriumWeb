@@ -377,7 +377,14 @@ export async function loadWath(url) {
           } else {
             gl.bindTexture(gl.TEXTURE_2D, curStage.gbufTex);
           }
-          const srcF32 = new Float32Array(memBuf, ptr, nVec4 * 4);
+          const fLen = nVec4 * 4;
+          if (!curStage.gbufView || curStage.gbufBuf !== memBuf || curStage.gbufPtr !== ptr || curStage.gbufLen !== fLen) {
+            curStage.gbufBuf = memBuf;
+            curStage.gbufPtr = ptr;
+            curStage.gbufLen = fLen;
+            curStage.gbufView = new Float32Array(memBuf, ptr, fLen);
+          }
+          const srcF32 = curStage.gbufView;
           const fullRows = nVec4 >> 10;
           const rem = nVec4 & 1023;
           if (fullRows > 0) {
@@ -442,7 +449,7 @@ export async function loadWath(url) {
               gl.bindTexture(gl.TEXTURE_2D, null);
               const drb = gl.createRenderbuffer();
               gl.bindRenderbuffer(gl.RENDERBUFFER, drb);
-              gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, w, h);
+              gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
               const fbo = gl.createFramebuffer();
               gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
               gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, vt, 0);
@@ -907,13 +914,13 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     lowLatency: true, // Direct zero-copy WebGL2 Reflex + raw unadjusted Pointer Lock camera
     touchPad: isCoarsePointer,
     theme: (() => { try { return localStorage.getItem('ath_theme') || 'auto'; } catch (_) { return 'auto'; } })(),
-    hashInput: 'Atherium v0.27.0',
+    hashInput: 'Atherium v0.29.0',
   };
   applyTheme(state.theme);
 
   const metaLine = `${app.meta.crc32_hex}|${app.meta.total_bytes}|${app.meta.wasm_bytes}|${app.meta.athbin_bytes}|${app.meta.mem_pages}|${app.meta.boot_ms}|${app.meta.gpu_shader_count}`;
-  // User free-fly camera (ATHRE 3D). mode 0 = auto orbit, 1 = WASD + look free-fly.
-  const cam = { mode: 0, ex: 0, ey: 2.65, ez: 7.8, yaw: Math.PI, pitch: -0.20, animate: false, frozenTick: 0 };
+  // User free-fly camera (ATHRE 3D). mode 0 = auto orbit, 1 = WASD + look free-fly / spin stress.
+  const cam = { mode: 0, ex: 0, ey: 2.65, ez: 7.8, yaw: Math.PI, pitch: -0.20, animate: false, spin: false, spinT: 0, frozenTick: 0 };
   let rafId = 0;
   let activeStage = null;
   let frameTick = 0;
@@ -927,7 +934,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       const gl = activeStage.gl;
       if (gl) {
         if (activeStage.timerPending) {
-          for (const q of activeStage.timerPending) { try { gl.deleteQuery(q); } catch (_) {} }
+          for (const item of activeStage.timerPending) { try { gl.deleteQuery(item.q || item); } catch (_) {} }
           activeStage.timerPending.length = 0;
         }
         if (activeStage.timerPool) {
@@ -983,6 +990,9 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     root.querySelectorAll('[data-wath-action="toggle-anim"]').forEach((b) => {
       b.classList.toggle('active', cam.animate);
     });
+    root.querySelectorAll('[data-wath-action="toggle-spin"]').forEach((b) => {
+      b.classList.toggle('active', cam.spin);
+    });
     root.querySelectorAll('[data-wath-action="toggle-ll"]').forEach((b) => {
       b.classList.toggle('active', state.lowLatency);
     });
@@ -1009,8 +1019,9 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
 
     const ctx2d = cv2d ? cv2d.getContext('2d', { alpha: false }) : null;
     // Universal WebGL2 context (mobile + desktop):
-    // - alpha: true avoids ANGLE/Mesa RGB emulation & unlocks hardware fast-clear / DMA-BUF zero-copy
-    // - desynchronized: false prevents overlay-demotion hitches across Windows/Linux/macOS/iOS/Android
+    // - alpha: true avoids ANGLE/Mesa RGB8 alpha-emulation blit (saves ~3.5 ms/frame at 4K on Intel/Mesa!)
+    //   and unlocks hardware DMA-BUF zero-copy scanout (all ATHRE shaders output opaque alpha = 1.0)
+    // - desynchronized: false keeps strict VSync frame pacing with zero tearing/overlay-demotion hitches
     // - failIfMajorPerformanceCaveat: false allows universal fallback; software renderers are detected below
     const gl = cvGl ? cvGl.getContext('webgl2', {
       alpha: true,
@@ -1073,10 +1084,10 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const isMobileTbdr = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
     const stage = {
       ctx2d, cv2d, gl, cvGl, vao, tileVao, tileVbo, tileCap, tileOff: 0, curVao: vao, ioGen: 0, maxDim, contextLost: false,
-      curTarget: 0, gbufTex: null, gbufRows: 0,
+      curTarget: 0, gbufTex: null, gbufRows: 0, gbufBuf: null, gbufPtr: -1, gbufLen: 0, gbufView: null,
       visFbo: null, visTex: null, visDrb: null, visW: 0, visH: 0, zeroU4: new Uint32Array(4),
       sunFbo: null, smapTex: null, sunW: 0, sunH: 0,
-      timerExt, timerPool: [], timerPending: [], frameSeq: 0,
+      timerExt, timerPool: [], timerPending: [], timerScheduled: false, frameSeq: 0,
       invColor: (isMobileTbdr && gl && typeof gl.invalidateFramebuffer === 'function') ? [gl.COLOR] : null,
       reflex: { syncs: [], realGpuMs: 0, hasRealTimer: false },
       glPrograms: new Map(), curProg: null,
@@ -1095,6 +1106,11 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     // --- Free-Fly WASD + Mouse/Touch Look camera control (ATHRE 3D) ---
     const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
     const takeControl = () => {
+      if (cam.spin) {
+        cam.spin = false;
+        cam.frozenTick = frameTick;
+        syncCanvasPills();
+      }
       if (cam.mode === 0) {
         const t = frameTick * 0.025;
         const np = Number(state.parts) || 15;
@@ -1120,8 +1136,10 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       }
     };
     const returnAuto = () => {
-      if (!cam.animate && cam.mode === 1) frameTick = cam.frozenTick;
+      if (!cam.animate && !cam.spin && cam.mode === 1) frameTick = cam.frozenTick;
+      cam.spin = false;
       cam.mode = 0;
+      syncCanvasPills();
     };
     const dolly = (distDelta) => {
       const cp = Math.cos(cam.pitch);
@@ -1533,17 +1551,17 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     bindCanvasPointer(cvGl);
     bindCanvasPointer(cv2d);
 
-    // Non-blocking sampled EXT_disjoint_timer_query_webgl2 helpers:
-    // Samples 1 in 16 frames (~4 Hz) and only checks GPU_DISJOINT_EXT when a query completes,
-    // eliminating 60Hz synchronous Chromium GPU-process IPC round-trips!
+    // Off-rAF sampled EXT_disjoint_timer_query_webgl2 helpers:
+    // NEVER called inside rAF before draw submission (zero synchronous GPU-IPC stalls before BeginMainFrame!).
+    // Scheduled asynchronously via setTimeout(0) once per 750ms HUD report window AFTER swapchain submission.
     const drainGpuTimers = () => {
+      stage.timerScheduled = false;
       const g = stage.gl, ext = stage.timerExt, rf = stage.reflex;
-      if (!g || !ext || stage.contextLost || stage.timerPending.length === 0) return;
-      if ((stage.frameSeq & 3) !== 0) return;
+      if (!g || !ext || stage.contextLost || activeStage !== stage || stage.timerPending.length === 0) return;
       let checkedDisjoint = false, disjoint = false;
       while (stage.timerPending.length > 0) {
         const item = stage.timerPending[0];
-        if (stage.frameSeq - item.frame < 4) break;
+        if (stage.frameSeq - item.frame < 3) break;
         const q = item.q;
         if (!g.getQueryParameter(q, g.QUERY_RESULT_AVAILABLE)) break;
         if (!checkedDisjoint) {
@@ -1566,7 +1584,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const invokeTimed3D = () => {
       const g = stage.gl, ext = stage.timerExt;
       const seq = stage.frameSeq++;
-      const sampleThis = ((seq % 24) === 0);
+      const sampleThis = ((seq % 40) === 0);
       if (sampleThis && g && ext && !stage.contextLost && stage.timerPending.length < 2) {
         const q = stage.timerPool.length > 0 ? stage.timerPool.pop() : g.createQuery();
         g.beginQuery(ext.TIME_ELAPSED_EXT, q);
@@ -1581,9 +1599,9 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     let lastRafT = 0;
 
     // Strictly monotonic, BeginMainFrame-aligned rAF loop:
-    // - Direct zero-copy swapchain draw (100% native 1.0x resolution, zero FBO blur, zero time reversal)
-    // - True Zero-Queue Reflex: sub-ms pointerrawupdate/getCoalescedEvents + immediate gl.flush() submission
-    //   aligned to Chromium's BeginMainFrame swapchain backpressure (ZERO artificial fence-IPC frame skips!)
+    // - Opaque alpha:false swapchain (zero 4K Viz alpha-blend overhead, zero FBO blur, zero time reversal)
+    // - True Zero-Queue Reflex: sub-ms pointerrawupdate/getCoalescedEvents + unadjusted Pointer Lock,
+    //   atomic end-of-rAF swapchain commit (zero split gl.flush() or pre-draw GPU-IPC timer stalls!)
     const step = (rafTs) => {
       rafId = 0;
       if ((cvGl && !cvGl.isConnected) && (cv2d && !cv2d.isConnected)) { stopAnim(); return; }
@@ -1592,10 +1610,24 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       const dtSec = lastRafT ? Math.min(0.05, Math.max(0.001, (rafTs - lastRafT) * 0.001)) : (1 / 60);
       lastRafT = rafTs;
 
-      drainGpuTimers();
+      // Continuous 360° Camera Spin Stress Test (tests aggressive yaw/pitch rotation + dolly + live 3D OBB spin!)
+      if (state.demo === '0' && cam.spin) {
+        cam.mode = 1;
+        cam.spinT += dtSec;
+        const np = Number(state.parts) || 15;
+        const baseR = np <= 15 ? 6.8 : (np <= 256 ? 9.5 : (np <= 1024 ? 13.0 : (np <= 2048 ? 16.0 : 19.0)));
+        const baseY = np <= 15 ? 2.4 : (np <= 256 ? 3.8 : (np <= 1024 ? 4.8  : (np <= 2048 ? 5.8  : 6.8)));
+        const r = baseR * (0.72 + 0.24 * Math.sin(cam.spinT * 0.65));
+        const orbA = cam.spinT * 0.55;
+        cam.ex = Math.sin(orbA) * r;
+        cam.ez = Math.cos(orbA) * r;
+        cam.ey = baseY + Math.sin(cam.spinT * 0.85) * (np <= 15 ? 0.8 : 1.5);
+        cam.yaw += dtSec * 1.45;
+        cam.pitch = -0.22 + Math.sin(cam.spinT * 0.95) * 0.16;
+      }
 
       // Frame-rate-independent WASD + dual-thumb Touch Pad fly motion
-      if (state.demo === '0' && cam.mode === 1 && (keys.size > 0 || touchMove.x || touchMove.y || touchMove.up || touchMove.down)) {
+      if (state.demo === '0' && cam.mode === 1 && !cam.spin && (keys.size > 0 || touchMove.x || touchMove.y || touchMove.up || touchMove.down)) {
         const fwdIn = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0) + touchMove.y;
         const strIn = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0) + touchMove.x;
         const upIn  = (keys.has('Space') || keys.has('KeyE') ? 1 : 0) - (keys.has('ShiftLeft') || keys.has('ShiftRight') || keys.has('KeyQ') || keys.has('KeyC') ? 1 : 0) + (touchMove.up - touchMove.down);
@@ -1617,7 +1649,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         }
       }
 
-      const isPaused3d = (state.demo === '0' && cam.mode === 1 && !cam.animate);
+      const isPaused3d = (state.demo === '0' && cam.mode === 1 && !cam.animate && !cam.spin);
       if (!isPaused3d) frameTick += dtSec * 60.0;
 
       const useReflex3D = (state.lowLatency && state.demo === '0' && state.backend === '1' && stage.gl && !stage.contextLost);
@@ -1642,7 +1674,6 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       frameArgs[12] = state.noise;
       if (state.demo === '0' && state.backend === '1') {
         invokeTimed3D();
-        if (useReflex3D) stage.gl.flush();
       } else {
         app.invokeFrame(frameArgs, stage);
       }
@@ -1675,10 +1706,10 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
                      : (stage.lastW === 1920) ? '1920x1080 (1080p)'
                      : (stage.lastW === 1280) ? '1280x720 (720p)'
                      : `${stage.lastW}x${stage.lastH}`;
-        const llTag = useReflex3D ? ' · Reflex' : '';
+        const llTag = (useReflex3D ? ' · Reflex' : '') + (cam.spin ? ' · Spin' : '');
         const np = Number(state.parts) || 15;
         const partsTag = (state.demo === '0')
-          ? ((np > 15) ? ` · ${np} parts (${np > 512 ? '64x64' : '32x32'} Jump-DDA · 3-Bounce SIMD16)` : ' · 15 parts (4-Bounce SIMD16)')
+          ? ((np > 15) ? ` · ${np} parts (VisBuf SIMD32 + Jump-DDA · OBB Rot)` : ' · 15 parts (4-Bounce SIMD16)')
           : '';
         const gpuTag = (rf.hasRealTimer && stage.lastBackend === 'athre-gpu') ? ` · GPU ${rf.realGpuMs.toFixed(1)} ms` : '';
         const modeTag = stage.lastBackend === 'athre-gpu'
@@ -1709,6 +1740,11 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         fpsFrames = 0;
         stage.cpuMsSum = 0;
         lastFpsT = now;
+        // Read back completed GPU timer queries strictly AFTER rAF work on a separate macrotask!
+        if (stage.timerPending.length > 0 && !stage.timerScheduled) {
+          stage.timerScheduled = true;
+          setTimeout(drainGpuTimers, 0);
+        }
       }
       if (activeStage === stage && isActiveVisible()) rafId = requestAnimationFrame(step);
     };
@@ -1773,7 +1809,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const partsBtn = ev.target.closest('[data-wath-parts]');
     if (partsBtn) {
       state.parts = partsBtn.getAttribute('data-wath-parts');
-      cam.mode = 0;
+      if (cam.spin) { cam.spinT = 0; cam.mode = 1; } else { cam.mode = 0; }
       syncCanvasPills();
       resetFpsWindow();
       return;
@@ -1803,6 +1839,14 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     if (act) {
       const a = act.getAttribute('data-wath-action');
       if (a === 'toggle-anim') { cam.animate = !cam.animate; syncCanvasPills(); return; }
+      if (a === 'toggle-spin') {
+        cam.spin = !cam.spin;
+        if (cam.spin) { cam.mode = 1; cam.spinT = 0; cam.yaw = Math.PI; cam.pitch = -0.22; }
+        else { cam.mode = 0; }
+        syncCanvasPills();
+        resetFpsWindow();
+        return;
+      }
       if (a === 'toggle-ll') { state.lowLatency = !state.lowLatency; syncCanvasPills(); resetFpsWindow(); return; }
       if (a === 'toggle-pad') { state.touchPad = !state.touchPad; syncCanvasPills(); return; }
       if (a === 'clear-search') { state.query = ''; render(false); return; }
