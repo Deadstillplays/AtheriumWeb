@@ -110,6 +110,15 @@ function compileGpuProgram(gl, rawSrc) {
     gl.deleteProgram(prog);
     return null;
   }
+  const uGbuf = gl.getUniformLocation(prog, 'u_gbuf');
+  const uVis  = gl.getUniformLocation(prog, 'u_vis');
+  const uSmap = gl.getUniformLocation(prog, 'u_smap');
+  if (uGbuf || uVis || uSmap) {
+    gl.useProgram(prog);
+    if (uGbuf) gl.uniform1i(uGbuf, 0);
+    if (uVis)  gl.uniform1i(uVis, 1);
+    if (uSmap) gl.uniform1i(uSmap, 2);
+  }
   return {
     prog,
     isTiled,
@@ -286,6 +295,16 @@ export async function loadWath(url) {
             curStage.justCompiled = true;
           }
           if (!entry) return -1n;
+          if (curStage.curTarget !== 0) {
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            gl.disable(gl.DEPTH_TEST);
+            gl.depthMask(false);
+            gl.colorMask(true, true, true, true);
+            if (curStage.visTex) { gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, curStage.visTex); }
+            if (curStage.smapTex) { gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, curStage.smapTex); }
+            curStage.curTarget = 0;
+            curStage.lastW = -1;
+          }
           if (curStage.cvGl.width !== w || curStage.cvGl.height !== h) {
             curStage.cvGl.width = w;
             curStage.cvGl.height = h;
@@ -331,10 +350,162 @@ export async function loadWath(url) {
           curStage.lastH = h;
           return 0n;
         }
-        // SYS_GPU_TILES_IO (0xA7): Generic instanced tile-bucket WebGL2 dispatch
+        // SYS_GPU_SET_BUF (0xA8): Generic RGBA32F GPU buffer texture upload (TEXTURE0 -> u_gbuf)
+        //   R0=ptr, R1=n_vec4 (width=1024 texels, rows=ceil(n_vec4/1024))
+        if (id === 0xA8) {
+          if (!curStage || !curStage.gl || curStage.contextLost) return -1n;
+          const ptr = Number(r0) >>> 0;
+          const nVec4 = Number(r1) | 0;
+          if (nVec4 <= 0) return 0n;
+          if (ptr + nVec4 * 16 > memBuf.byteLength) return -1n;
+          const gl = curStage.gl;
+          if (gl.isContextLost && gl.isContextLost()) { curStage.contextLost = true; return -1n; }
+          const rows = (nVec4 + 1023) >> 10;
+          gl.activeTexture(gl.TEXTURE0);
+          if (!curStage.gbufTex || rows > curStage.gbufRows) {
+            if (curStage.gbufTex) gl.deleteTexture(curStage.gbufTex);
+            const tex = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, tex);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            const allocRows = Math.max(rows, 16);
+            gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, 1024, allocRows);
+            curStage.gbufTex = tex;
+            curStage.gbufRows = allocRows;
+          } else {
+            gl.bindTexture(gl.TEXTURE_2D, curStage.gbufTex);
+          }
+          const srcF32 = new Float32Array(memBuf, ptr, nVec4 * 4);
+          const fullRows = nVec4 >> 10;
+          const rem = nVec4 & 1023;
+          if (fullRows > 0) {
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1024, fullRows, gl.RGBA, gl.FLOAT, srcF32, 0);
+          }
+          if (rem > 0) {
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, fullRows, rem, 1, gl.RGBA, gl.FLOAT, srcF32, fullRows * 4096);
+          }
+          return 0n;
+        }
+        // SYS_GPU_SET_TARGET (0xA9): Generic offscreen render target switch
+        //   R0=target_id (0=swapchain RGBA8, 1=R16UI+D16 vis FBO, 2=D24 PCF shadow FBO),
+        //   R1=w, R2=h, R3=flags (bit0=clear)
+        if (id === 0xA9) {
+          if (!curStage || !curStage.gl || curStage.contextLost) return -1n;
+          const tgt = Number(r0) | 0;
+          let w = Number(r1) | 0, h = Number(r2) | 0;
+          const flags = Number(r3) | 0;
+          if (w <= 0 || h <= 0) return -1n;
+          if (curStage.maxDim && (w > curStage.maxDim || h > curStage.maxDim)) {
+            const sc = curStage.maxDim / Math.max(w, h);
+            w = Math.max(16, (Math.floor(w * sc) & ~1));
+            h = Math.max(16, (Math.floor(h * sc) & ~1));
+          }
+          const gl = curStage.gl;
+          if (gl.isContextLost && gl.isContextLost()) { curStage.contextLost = true; return -1n; }
+          if (tgt === 0) {
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            gl.disable(gl.DEPTH_TEST);
+            gl.depthMask(false);
+            gl.colorMask(true, true, true, true);
+            if (curStage.cvGl.width !== w || curStage.cvGl.height !== h) {
+              curStage.cvGl.width = w;
+              curStage.cvGl.height = h;
+            }
+            gl.viewport(0, 0, w, h);
+            if (curStage.visTex) { gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, curStage.visTex); }
+            if (curStage.smapTex) { gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, curStage.smapTex); }
+            curStage.curTarget = 0;
+            curStage.lastW = w;
+            curStage.lastH = h;
+            return 0n;
+          }
+          if (tgt === 1) {
+            gl.activeTexture(gl.TEXTURE1);
+            gl.bindTexture(gl.TEXTURE_2D, null);
+            if (!curStage.visFbo || curStage.visW !== w || curStage.visH !== h) {
+              if (curStage.visTex) gl.deleteTexture(curStage.visTex);
+              if (curStage.visDrb) gl.deleteRenderbuffer(curStage.visDrb);
+              if (curStage.visFbo) gl.deleteFramebuffer(curStage.visFbo);
+              const vt = gl.createTexture();
+              gl.bindTexture(gl.TEXTURE_2D, vt);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+              gl.texStorage2D(gl.TEXTURE_2D, 1, gl.R16UI, w, h);
+              gl.bindTexture(gl.TEXTURE_2D, null);
+              const drb = gl.createRenderbuffer();
+              gl.bindRenderbuffer(gl.RENDERBUFFER, drb);
+              gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, w, h);
+              const fbo = gl.createFramebuffer();
+              gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+              gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, vt, 0);
+              gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, drb);
+              curStage.visTex = vt; curStage.visDrb = drb; curStage.visFbo = fbo;
+              curStage.visW = w; curStage.visH = h;
+            } else {
+              gl.bindFramebuffer(gl.FRAMEBUFFER, curStage.visFbo);
+            }
+            gl.viewport(0, 0, w, h);
+            gl.colorMask(true, true, true, true);
+            gl.enable(gl.DEPTH_TEST);
+            gl.depthFunc(gl.LESS);
+            gl.depthMask(true);
+            if (flags & 1) {
+              gl.clearBufferuiv(gl.COLOR, 0, curStage.zeroU4);
+              gl.clearDepth(1.0);
+              gl.clear(gl.DEPTH_BUFFER_BIT);
+            }
+            curStage.curTarget = 1;
+            return 0n;
+          }
+          if (tgt === 2) {
+            gl.activeTexture(gl.TEXTURE2);
+            gl.bindTexture(gl.TEXTURE_2D, null);
+            if (!curStage.sunFbo || curStage.sunW !== w || curStage.sunH !== h) {
+              if (curStage.smapTex) gl.deleteTexture(curStage.smapTex);
+              if (curStage.sunFbo) gl.deleteFramebuffer(curStage.sunFbo);
+              const st = gl.createTexture();
+              gl.bindTexture(gl.TEXTURE_2D, st);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LESS);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+              gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, w, h);
+              gl.bindTexture(gl.TEXTURE_2D, null);
+              const fbo = gl.createFramebuffer();
+              gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+              gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, st, 0);
+              gl.drawBuffers([gl.NONE]);
+              gl.readBuffer(gl.NONE);
+              curStage.smapTex = st; curStage.sunFbo = fbo;
+              curStage.sunW = w; curStage.sunH = h;
+            } else {
+              gl.bindFramebuffer(gl.FRAMEBUFFER, curStage.sunFbo);
+            }
+            gl.viewport(0, 0, w, h);
+            gl.colorMask(false, false, false, false);
+            gl.enable(gl.DEPTH_TEST);
+            gl.depthFunc(gl.LESS);
+            gl.depthMask(true);
+            if (flags & 1) {
+              gl.clearDepth(1.0);
+              gl.clear(gl.DEPTH_BUFFER_BIT);
+            }
+            curStage.curTarget = 2;
+            return 0n;
+          }
+          return -1n;
+        }
+        // SYS_GPU_TILES_IO (0xA7), SYS_GPU_TILES_VIS (0xAA), SYS_GPU_TILES_DEPTH (0xAB):
+        //   Generic instanced tile/impostor-quad WebGL2 dispatch
         //   R0=fn_pc, R1=w|(h<<16)|(flags<<32), R2=io_ptr, R3=tiles_ptr|(count<<32)
-        //   Each tile instance is 24 bytes: vec4 clip_rect (f32 x4) + uvec2 tile_masks (u32 x2)
-        if (id === 0xA7) {
+        //   Each instance is 24 bytes: vec4 clip_rect (f32 x4) + uvec2 meta (u32 x2)
+        if (id === 0xA7 || id === 0xAA || id === 0xAB) {
           if (!curStage || !curStage.gl || curStage.contextLost) return -1n;
           const fnPc = Number(r0) >>> 0;
           let w = Number(r1 & 0xFFFFn) | 0;
@@ -363,21 +534,33 @@ export async function loadWath(url) {
             curStage.justCompiled = true;
           }
           if (!entry || !entry.isTiled) return -1n;
-          if (curStage.cvGl.width !== w || curStage.cvGl.height !== h) {
-            curStage.cvGl.width = w;
-            curStage.cvGl.height = h;
-            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-            gl.viewport(0, 0, w, h);
-          } else if (curStage.lastW !== w || curStage.lastH !== h) {
-            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-            gl.viewport(0, 0, w, h);
+          if (id === 0xA7) {
+            if (curStage.curTarget !== 0) {
+              gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+              gl.disable(gl.DEPTH_TEST);
+              gl.depthMask(false);
+              gl.colorMask(true, true, true, true);
+              if (curStage.visTex) { gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, curStage.visTex); }
+              if (curStage.smapTex) { gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, curStage.smapTex); }
+              curStage.curTarget = 0;
+              curStage.lastW = -1;
+            }
+            if (curStage.cvGl.width !== w || curStage.cvGl.height !== h) {
+              curStage.cvGl.width = w;
+              curStage.cvGl.height = h;
+              gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+              gl.viewport(0, 0, w, h);
+            } else if (curStage.lastW !== w || curStage.lastH !== h) {
+              gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+              gl.viewport(0, 0, w, h);
+            }
+            if (curStage.cvGl.style.display !== 'block') curStage.cvGl.style.display = 'block';
+            if (curStage.cv2d && curStage.cv2d.style.display !== 'none') curStage.cv2d.style.display = 'none';
           }
-          if (curStage.cvGl.style.display !== 'block') curStage.cvGl.style.display = 'block';
-          if (curStage.cv2d && curStage.cv2d.style.display !== 'none') curStage.cv2d.style.display = 'none';
           const isFirst = (flags & 1) !== 0;
           if (isFirst) {
             curStage.ioGen++;
-            if (curStage.invColor) gl.invalidateFramebuffer(gl.FRAMEBUFFER, curStage.invColor);
+            if (id === 0xA7 && curStage.invColor) gl.invalidateFramebuffer(gl.FRAMEBUFFER, curStage.invColor);
           }
           if (curStage.curVao !== curStage.tileVao) {
             gl.bindVertexArray(curStage.tileVao);
@@ -411,9 +594,11 @@ export async function loadWath(url) {
             entry.lastIoGen = curStage.ioGen;
           }
           gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
-          curStage.lastBackend = 'athre-gpu';
-          curStage.lastW = w;
-          curStage.lastH = h;
+          if (id === 0xA7) {
+            curStage.lastBackend = 'athre-gpu';
+            curStage.lastW = w;
+            curStage.lastH = h;
+          }
           return 0n;
         }
         // --- Browser Storage Syscalls (0x99..0x9B): localStorage (0) & sessionStorage (1) ---
@@ -710,6 +895,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     cat: 'all',
     query: '',
     demo: '0',
+    parts: '15',
+    noise: '1',
     res: isSmallMobile ? '1' : '2', // 720p default on mobile phones (60 FPS + low heat), 1080p on desktop
     userPickedRes: false,
     backend: '1',  // default: GPU WebGL2 (.athbin -> GLSL ES 3.00), auto-falls back to CPU Wasm if unavailable
@@ -746,6 +933,14 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         if (activeStage.reflex && activeStage.reflex.syncs) {
           while (activeStage.reflex.syncs.length > 0) gl.deleteSync(activeStage.reflex.syncs.pop());
         }
+        if (activeStage.gbufTex) gl.deleteTexture(activeStage.gbufTex);
+        if (activeStage.visTex) gl.deleteTexture(activeStage.visTex);
+        if (activeStage.visDrb) gl.deleteRenderbuffer(activeStage.visDrb);
+        if (activeStage.visFbo) gl.deleteFramebuffer(activeStage.visFbo);
+        if (activeStage.smapTex) gl.deleteTexture(activeStage.smapTex);
+        if (activeStage.sunFbo) gl.deleteFramebuffer(activeStage.sunFbo);
+        if (activeStage.tileVbo) gl.deleteBuffer(activeStage.tileVbo);
+        if (activeStage.tileVao) gl.deleteVertexArray(activeStage.tileVao);
         if (activeStage.vao) gl.deleteVertexArray(activeStage.vao);
         for (const e of activeStage.glPrograms.values()) {
           if (e && e.prog) gl.deleteProgram(e.prog);
@@ -790,6 +985,14 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     root.querySelectorAll('[data-wath-action="toggle-pad"]').forEach((b) => {
       b.classList.toggle('active', state.touchPad);
     });
+    root.querySelectorAll('[data-wath-parts]').forEach((b) => {
+      b.classList.toggle('active', b.getAttribute('data-wath-parts') === state.parts);
+    });
+    root.querySelectorAll('[data-wath-noise]').forEach((b) => {
+      b.classList.toggle('active', b.getAttribute('data-wath-noise') === state.noise);
+    });
+    const scaleRow = document.getElementById('wath-scale-row');
+    if (scaleRow) scaleRow.style.display = (state.demo === '0') ? '' : 'none';
     const padEl = document.getElementById('wath-touch-pad');
     if (padEl) padEl.classList.toggle('touch-on', state.touchPad && state.demo === '0');
   }
@@ -866,6 +1069,9 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const isMobileTbdr = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
     const stage = {
       ctx2d, cv2d, gl, cvGl, vao, tileVao, tileVbo, tileCap, tileOff: 0, curVao: vao, ioGen: 0, maxDim, contextLost: false,
+      curTarget: 0, gbufTex: null, gbufRows: 0,
+      visFbo: null, visTex: null, visDrb: null, visW: 0, visH: 0, zeroU4: new Uint32Array(4),
+      sunFbo: null, smapTex: null, sunW: 0, sunH: 0,
       timerExt, timerPool: [], timerPending: [], frameSeq: 0,
       invColor: (isMobileTbdr && gl && typeof gl.invalidateFramebuffer === 'function') ? [gl.COLOR] : null,
       reflex: { syncs: [], realGpuMs: 0, hasRealTimer: false },
@@ -880,19 +1086,31 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const fpsEl = document.getElementById('wath-fps');
     lastFpsT = performance.now();
     fpsFrames = 0;
-    const frameArgs = ['frame', state.demo, '0', state.res, state.backend, '0', '0', '26500', '78000', '314159', '-20000'];
+    const frameArgs = ['frame', state.demo, '0', state.res, state.backend, '0', '0', '26500', '78000', '314159', '-20000', state.parts, state.noise];
 
     // --- Free-Fly WASD + Mouse/Touch Look camera control (ATHRE 3D) ---
     const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
     const takeControl = () => {
       if (cam.mode === 0) {
         const t = frameTick * 0.025;
-        cam.ex = Math.sin(t * 0.42) * 7.8;
-        cam.ey = 2.65 + Math.sin(t * 0.35) * 0.55;
-        cam.ez = Math.cos(t * 0.42) * 7.8;
-        const dx = -cam.ex, dy = 1.05 - cam.ey, dz = -cam.ez;
-        cam.yaw = Math.atan2(dx, dz);
-        cam.pitch = Math.atan2(dy, Math.hypot(dx, dz));
+        const np = Number(state.parts) || 15;
+        if (np > 15) {
+          const orbR = np <= 256 ? 13.0 : (np <= 1024 ? 18.0 : (np <= 2048 ? 22.0 : 26.0));
+          const orbY = np <= 256 ? 4.4  : (np <= 1024 ? 5.8  : (np <= 2048 ? 7.0  : 8.4));
+          cam.ex = Math.sin(t * 0.36) * orbR;
+          cam.ey = orbY + Math.sin(t * 0.28) * 1.6;
+          cam.ez = Math.cos(t * 0.36) * orbR;
+          const dx = -cam.ex, dy = 1.6 - cam.ey, dz = -cam.ez;
+          cam.yaw = Math.atan2(dx, dz);
+          cam.pitch = Math.atan2(dy, Math.hypot(dx, dz));
+        } else {
+          cam.ex = Math.sin(t * 0.42) * 7.8;
+          cam.ey = 2.65 + Math.sin(t * 0.35) * 0.55;
+          cam.ez = Math.cos(t * 0.42) * 7.8;
+          const dx = -cam.ex, dy = 1.05 - cam.ey, dz = -cam.ez;
+          cam.yaw = Math.atan2(dx, dz);
+          cam.pitch = Math.atan2(dy, Math.hypot(dx, dz));
+        }
         cam.frozenTick = frameTick;
         cam.mode = 1;
       }
@@ -903,9 +1121,10 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     };
     const dolly = (distDelta) => {
       const cp = Math.cos(cam.pitch);
-      cam.ex += Math.sin(cam.yaw) * cp * distDelta;
-      cam.ey = clamp(cam.ey + Math.sin(cam.pitch) * distDelta, 0.24, 18.0);
-      cam.ez += Math.cos(cam.yaw) * cp * distDelta;
+      const scale = (Number(state.parts) > 15) ? 1.8 : 1.0;
+      cam.ex += Math.sin(cam.yaw) * cp * distDelta * scale;
+      cam.ey = clamp(cam.ey + Math.sin(cam.pitch) * distDelta * scale, 0.24, 34.0);
+      cam.ez += Math.cos(cam.yaw) * cp * distDelta * scale;
     };
 
     const keys = new Set();
@@ -1019,6 +1238,10 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         stage.tileVbo = null;
         stage.curVao = null;
         stage.tileOff = 0;
+        stage.curTarget = 0;
+        stage.gbufTex = null; stage.gbufRows = 0;
+        stage.visFbo = null; stage.visTex = null; stage.visDrb = null; stage.visW = 0; stage.visH = 0;
+        stage.sunFbo = null; stage.smapTex = null; stage.sunW = 0; stage.sunH = 0;
         stage.reflex.syncs.length = 0;
         if (fpsEl) fpsEl.textContent = 'WebGL2 context paused (restoring on return)...';
       };
@@ -1381,9 +1604,10 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
           const mz = fz * fwdIn + rz * strIn;
           const ml = Math.hypot(mx, my, mz);
           if (ml > 1e-4) {
-            const sp = (5.4 * Math.min(1.0, ml) * dtSec) / ml;
+            const baseSp = (Number(state.parts) > 15) ? 9.5 : 5.4;
+            const sp = (baseSp * Math.min(1.0, ml) * dtSec) / ml;
             cam.ex += mx * sp;
-            cam.ey = clamp(cam.ey + my * sp, 0.24, 18.0);
+            cam.ey = clamp(cam.ey + my * sp, 0.24, 34.0);
             cam.ez += mz * sp;
           }
         }
@@ -1401,15 +1625,17 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       frameArgs[2] = Math.round(activeTick * 1000);
       frameArgs[3] = state.res;
       frameArgs[4] = state.backend;
-      const cm = cam.mode ? 1 : 0;
+      const cm = (cam.mode ? 1 : 0) | (cam.animate ? 2 : 0);
       frameArgs[5] = cm;
-      if (cm) {
+      if (cam.mode) {
         frameArgs[6]  = Math.round(cam.ex * 10000);
         frameArgs[7]  = Math.round(cam.ey * 10000);
         frameArgs[8]  = Math.round(cam.ez * 10000);
         frameArgs[9]  = Math.round(cam.yaw * 100000);
         frameArgs[10] = Math.round(cam.pitch * 100000);
       }
+      frameArgs[11] = state.parts;
+      frameArgs[12] = state.noise;
       if (state.demo === '0' && state.backend === '1') {
         invokeTimed3D();
         if (useReflex3D) stage.gl.flush();
@@ -1446,9 +1672,10 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
                      : (stage.lastW === 1280) ? '1280x720 (720p)'
                      : `${stage.lastW}x${stage.lastH}`;
         const llTag = useReflex3D ? ' · Reflex' : '';
+        const partsTag = (state.demo === '0' && Number(state.parts) > 15) ? ` · ${state.parts} parts (BVH+VisBuf)` : '';
         const gpuTag = (rf.hasRealTimer && stage.lastBackend === 'athre-gpu') ? ` · GPU ${rf.realGpuMs.toFixed(1)} ms` : '';
         const modeTag = stage.lastBackend === 'athre-gpu'
-          ? `ATHRE GPU (.athbin -> GLSL ES 3.00)${llTag}`
+          ? `ATHRE GPU (.athbin -> GLSL ES 3.00)${partsTag}${llTag}`
           : stage.lastBackend === 'gpu'
           ? 'GPU WebGL2 (.athbin -> GLSL ES 3.00)'
           : 'CPU Wasm SIMD128 (fb_blit)';
@@ -1532,6 +1759,21 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     if (resBtn) {
       state.res = resBtn.getAttribute('data-wath-res');
       state.userPickedRes = true;
+      syncCanvasPills();
+      resetFpsWindow();
+      return;
+    }
+    const partsBtn = ev.target.closest('[data-wath-parts]');
+    if (partsBtn) {
+      state.parts = partsBtn.getAttribute('data-wath-parts');
+      cam.mode = 0;
+      syncCanvasPills();
+      resetFpsWindow();
+      return;
+    }
+    const noiseBtn = ev.target.closest('[data-wath-noise]');
+    if (noiseBtn) {
+      state.noise = noiseBtn.getAttribute('data-wath-noise');
       syncCanvasPills();
       resetFpsWindow();
       return;

@@ -270,6 +270,16 @@ fn render_wath_live(demo_id: int, meta_p: int, meta_l: int) {
     print("      <button type=\"button\" class=\"cat-pill active\" data-wath-action=\"toggle-ll\" title=\"Direct zero-copy Reflex + raw unadjusted Pointer Lock camera (zero blur, instant response)\">Zero-Queue Reflex</button>\n");
     print("      <button type=\"button\" class=\"cat-pill\" data-wath-action=\"toggle-pad\" title=\"Toggle on-screen touch flight controls for mobile and tablets\">Touch Pad</button>\n");
     print("    </div>\n");
+    print("    <div class=\"cat-pills\" id=\"wath-scale-row\">\n");
+    print("      <button type=\"button\" class=\"cat-pill active\" data-wath-parts=\"15\" title=\"15-part showcase (CPU-tiled 6-shader raycaster)\">15 Parts</button>\n");
+    print("      <button type=\"button\" class=\"cat-pill\" data-wath-parts=\"256\" title=\"256 analytical PBR parts (Deferred VisBuf + 2048^2 Sun PCF + Quantized Rope-BVH)\">256 Parts</button>\n");
+    print("      <button type=\"button\" class=\"cat-pill\" data-wath-parts=\"1024\" title=\"1,024 analytical PBR parts at native 4K UHD\">1024 Parts</button>\n");
+    print("      <button type=\"button\" class=\"cat-pill\" data-wath-parts=\"2048\" title=\"2,048 analytical PBR parts at native 4K UHD\">2048 Parts</button>\n");
+    print("      <button type=\"button\" class=\"cat-pill\" data-wath-parts=\"4000\" title=\"4,000 analytical PBR parts stress test\">4000 Parts</button>\n");
+    print("      <button type=\"button\" class=\"cat-pill\" data-wath-noise=\"0\" title=\"Structured low-noise layout (0.2 jitter)\">Calm Noise</button>\n");
+    print("      <button type=\"button\" class=\"cat-pill active\" data-wath-noise=\"1\" title=\"Medium organic cluster noise (0.6 jitter)\">Med Noise</button>\n");
+    print("      <button type=\"button\" class=\"cat-pill\" data-wath-noise=\"2\" title=\"High chaotic 3D noise & dense overlaps (1.0 jitter)\">High Noise</button>\n");
+    print("    </div>\n");
     print("  </div>\n");
     print("  <div class=\"canvas-stage\">\n");
     print("    <div class=\"canvas-wrap\">\n");
@@ -510,6 +520,8 @@ fn main() {
         let ezl: int = (argc > 8)  ? arg_get(8,  query_p + 96, 30)  : 0;
         let cyl: int = (argc > 9)  ? arg_get(9,  query_p + 128, 30) : 0;
         let cpl: int = (argc > 10) ? arg_get(10, query_p + 160, 30) : 0;
+        let ptl: int = (argc > 11) ? arg_get(11, query_p + 192, 30) : 0;
+        let nll: int = (argc > 12) ? arg_get(12, query_p + 224, 30) : 0;
         render_wath_frame(_parse_int_raw(demo_p, dl, 0),
                           _parse_int_raw(theme_p, tl, 0),
                           _parse_int_raw(cat_p, rl, 2),
@@ -519,7 +531,9 @@ fn main() {
                           _parse_int_raw(query_p + 64, eyl, 26500),
                           _parse_int_raw(query_p + 96, ezl, 78000),
                           _parse_int_raw(query_p + 128, cyl, 314159),
-                          _parse_int_raw(query_p + 160, cpl, -20000));
+                          _parse_int_raw(query_p + 160, cpl, -20000),
+                          _parse_int_raw(query_p + 192, ptl, 15),
+                          _parse_int_raw(query_p + 224, nll, 1));
         return;
     }
     if (_str_eq_raw(cmd_p, cmd_l, "sieve")) {

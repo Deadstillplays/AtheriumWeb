@@ -89,8 +89,8 @@ fn shade_mandelbrot(x: int, y: int, w: int, h: int, tick: int) -> int {
     }
     let r: int = 16 + ((it * 7) & 127);
     let g: int = 38 + ((it * 11) & 191);
-    let b: int = 92 + ((it * 17) & 159);
-    return (r & 255) | ((g & 255) << 8) | ((b & 255) << 16) | (255 << 24);
+    let bl: int = 92 + ((it * 17) & 159);
+    return (r & 255) | ((g & 255) << 8) | ((bl & 255) << 16) | (255 << 24);
 }
 
 // GPU Shader 2: Resolution-Independent Multi-Octave Procedural Terrain (native 1080p / 4K UHD)
@@ -294,8 +294,8 @@ fn _render_mandelbrot_ilp4(fb: int, w: int, h: int, tick: int) {
     for (let k: int = 0; k < 36; k += 1) {
         let r: int = 16 + ((k * 7) & 127);
         let g: int = 38 + ((k * 11) & 191);
-        let b: int = 92 + ((k * 17) & 159);
-        pal[k] = (r & 255) | ((g & 255) << 8) | ((b & 255) << 16) | (255 << 24);
+        let bl: int = 92 + ((k * 17) & 159);
+        pal[k] = (r & 255) | ((g & 255) << 8) | ((bl & 255) << 16) | (255 << 24);
     }
     let black: int = (11 & 255) | ((11 & 255) << 8) | ((16 & 255) << 16) | (255 << 24);
     pal[36] = black;
@@ -474,7 +474,8 @@ fn _build_athre_3d_scene(sc: int, tick_m: int, cam_mode: int,
     }
 
     athre_set_time(sc, t);
-    if (cam_mode == 1) {
+    let cm_free: int = cam_mode & 1;
+    if (cm_free == 1) {
         let ex: float = ex_mm * 0.0001;
         let ey: float = ey_mm * 0.0001;
         let ez: float = ez_mm * 0.0001;
@@ -539,17 +540,198 @@ fn _build_athre_2d_scene(sc: int, tick_m: int) {
     athre_2d_circle(sc, 0.27, 0.70, 0.058, 0.68, 0.38, 0.98, 1.0, 1.0, 0.42);
 }
 
-// Dispatches ATHRE 3D/2D & pure-Atherium 2D shaders via Smart I/O GPU (0x98/0x97) with CPU fallback
+fn _big_hash_f(seed: int) -> float {
+    let h: int = (seed * 747796405) + 2891336453;
+    h = ((h >>> ((h >>> 28) + 4)) ^ h) * 277803737;
+    h = (h ^ (h >>> 22)) & 65535;
+    return (h * 1.0) * 0.000015259022;
+}
+
+// Pure-Atherium Multi-Scale 256 - 4,000 Analytical PBR Parts Scene Builder (Calm / Medium / High Noise)
+fn _build_athre_big_scene(big_sc: int, n_parts: int, noise_lvl: int, tick_m: int, cam_mode: int,
+                          ex_mm: int, ey_mm: int, ez_mm: int, yaw_m: int, pitch_m: int, aspect: float) {
+    let t: float = tick_m * 0.000025;
+    let meta: int = big_sc - 64;
+    let cur_mag: int = load64(meta + 0);
+    let cur_n: int = load32(meta + 8);
+    let cur_nl: int = load32(meta + 12);
+    let anim_on: int = (cam_mode >> 1) & 1;
+    let need_build: int = 0;
+    if (cur_mag != 0x41424947 || cur_n != n_parts || cur_nl != noise_lvl) {
+        need_build = 1;
+    }
+
+    let nf: float = (noise_lvl == 0) ? 0.18 : ((noise_lvl == 1) ? 0.60 : 1.00);
+    let field_r: float = (n_parts <= 256) ? 10.5 : ((n_parts <= 1024) ? 15.5 : ((n_parts <= 2048) ? 19.5 : 23.5));
+
+    if (need_build != 0) {
+        athre_big_init(big_sc);
+        athre_big_set_ground(big_sc, 0.0, 0.56, 0.45);
+        athre_big_set_fog(big_sc, (n_parts <= 256) ? 0.015 : ((n_parts <= 1024) ? 0.011 : 0.0085));
+        athre_big_set_sun(big_sc, 0.58, 0.74, 0.34, 1.0, 0.93, 0.80, 1.55);
+        athre_big_set_sky(big_sc, 0.30, 0.38, 0.54, 0.025, 0.06, 0.18);
+
+        // Hero centerpiece: giant mirror-chrome sphere + obsidian plinth (showcases 1000+ part BVH reflections!)
+        athre_big_add_sphere(big_sc, 0.0, 2.35, 0.0, 1.55,
+                             0.96, 0.98, 1.0, 0.98, 0.03, 1.0, 0.0);
+        athre_big_add_box(big_sc, 0.0, 0.38, 0.0, 2.1, 0.38, 2.1,
+                          0.12, 0.15, 0.22, 0.65, 0.18, 0.65, 0.0);
+
+        let rem: int = n_parts - 2;
+        if (rem < 0) { rem = 0; }
+        let grid_w: int = to_int(sqrt(rem * 1.0));
+        if (grid_w < 1) { grid_w = 1; }
+        let step: float = (field_r * 2.0) / (grid_w * 1.0);
+
+        for (let i: int = 0; i < rem; i += 1) {
+            let s0: int = i * 17 + noise_lvl * 9973 + n_parts * 31;
+            let r0: float = _big_hash_f(s0 + 1);
+            let r1: float = _big_hash_f(s0 + 2);
+            let r2: float = _big_hash_f(s0 + 3);
+            let r3: float = _big_hash_f(s0 + 4);
+            let r4: float = _big_hash_f(s0 + 5);
+            let r5: float = _big_hash_f(s0 + 6);
+
+            let gx: int = i % grid_w;
+            let gz: int = i / grid_w;
+            let bx: float = ((gx * 1.0 + 0.5) - (grid_w * 0.5)) * step;
+            let bz: float = ((gz * 1.0 + 0.5) - (grid_w * 0.5)) * step;
+            // Apply spatial noise jitter + push away from central hero monument
+            let px: float = bx + (r0 - 0.5) * step * (0.35 + nf * 1.65);
+            let pz: float = bz + (r1 - 0.5) * step * (0.35 + nf * 1.65);
+            let dist_c: float = sqrt(px * px + pz * pz);
+            if (dist_c < 3.1) {
+                let ang: float = r0 * 6.2831853;
+                let rr: float = 3.2 + r1 * (field_r - 3.2);
+                px = cos(ang) * rr;
+                pz = sin(ang) * rr;
+                dist_c = rr;
+            }
+
+            // Material palette: chrome, gold, cobalt, emerald, copper, obsidian, ceramic, emissive beacons
+            let pal: int = i & 7;
+            let cr: float = 0.90; let cg: float = 0.94; let cb: float = 0.98;
+            let met: float = 0.90; let rgh: float = 0.08; let refl: float = 0.92; let em: float = 0.0;
+            if (pal == 1) {
+                // 24K Gold
+                cr = 1.0; cg = 0.74; cb = 0.24; met = 0.92; rgh = 0.12; refl = 0.88;
+            } else if (pal == 2) {
+                // Cobalt Sapphire
+                cr = 0.16; cg = 0.48; cb = 0.98; met = 0.70; rgh = 0.10; refl = 0.72;
+            } else if (pal == 3) {
+                // Emerald Ceramic
+                cr = 0.10; cg = 0.80; cb = 0.48; met = 0.35; rgh = 0.18; refl = 0.45;
+            } else if (pal == 4) {
+                // Brushed Copper
+                cr = 0.94; cg = 0.45; cb = 0.22; met = 0.84; rgh = 0.22; refl = 0.76;
+            } else if (pal == 5) {
+                // Matte Terracotta / Limestone (exercises matte non-reflective fast path!)
+                cr = 0.78; cg = 0.34; cb = 0.22; met = 0.0; rgh = 0.90; refl = 0.0;
+            } else if (pal == 6) {
+                // Dark Obsidian Mirror
+                cr = 0.16; cg = 0.20; cb = 0.28; met = 0.94; rgh = 0.05; refl = 0.95;
+            } else if (pal == 7) {
+                // Matte Concrete / Titanium OR Emissive Beacon (1 in 16 parts glows!)
+                if ((i & 31) == 7) {
+                    cr = 0.20; cg = 0.88; cb = 1.0; met = 0.0; rgh = 0.20; refl = 0.0; em = 3.2;
+                } else if ((i & 31) == 23) {
+                    cr = 1.0; cg = 0.56; cb = 0.16; met = 0.0; rgh = 0.20; refl = 0.0; em = 2.8;
+                } else {
+                    cr = 0.74; cg = 0.78; cb = 0.84; met = 0.15; rgh = 0.82; refl = 0.0;
+                }
+            }
+
+            let base_sz: float = (n_parts <= 256) ? 0.42 : ((n_parts <= 1024) ? 0.34 : ((n_parts <= 2048) ? 0.30 : 0.26));
+            let wave_y: float = (sin(px * 0.38) * cos(pz * 0.38) + 1.0) * (0.45 + nf * 1.40);
+            let chaos_y: float = r2 * r2 * nf * 4.2;
+
+            if ((i % 3) != 0) {
+                // Analytical Sphere
+                let rad: float = base_sz * (0.55 + r3 * (0.65 + nf * 0.85));
+                let py: float = rad + wave_y * 0.45 + chaos_y;
+                athre_big_add_sphere(big_sc, px, py, pz, rad, cr, cg, cb, met, rgh, refl, em);
+            } else {
+                // Analytical Box / Architectural Pillar
+                let hx: float = base_sz * (0.55 + r3 * (0.60 + nf * 0.55));
+                let hz: float = base_sz * (0.55 + r4 * (0.60 + nf * 0.55));
+                let hy: float = base_sz * (0.75 + r5 * (1.20 + nf * 2.80));
+                let py: float = hy + ((noise_lvl == 2 && r2 > 0.72) ? (r2 * 2.2) : 0.0);
+                athre_big_add_box(big_sc, px, py, pz, hx, hy, hz, cr, cg, cb, met, rgh, refl, em);
+            }
+        }
+        athre_big_build_bvh(big_sc);
+        store64(meta + 0, 0x41424947);
+        store32(meta + 8, n_parts);
+        store32(meta + 12, noise_lvl);
+        store64(meta + 16, tick_m);
+    } else if (anim_on != 0 && tick_m != load64(meta + 16)) {
+        // Live animated wave turbulence across parts when "Animate scene while flying" is ON!
+        let n_cur: int = load32(big_sc + 260);
+        let raw_base: int = big_sc + 233472;
+        // Animate hero chrome sphere + wave-bob every 4th part for lively motion!
+        athre_big_move_prim(big_sc, 0, 0.0, 2.35 + sin(t * 1.8) * 0.35, 0.0);
+        let amp: float = 0.20 + nf * 0.55;
+        for (let i: int = 2; i < n_cur; i += 4) {
+            let p: int = raw_base + i * 32;
+            let px: float = load_f32(p + 0);
+            let pz: float = load_f32(p + 8);
+            let r0: float = load_f32(p + 12);
+            let is_b: int = (load32(p + 28) >> 24) & 1;
+            let min_y: float = (is_b != 0) ? load_f32(p + 16) : r0;
+            let wy: float = min_y + (sin(t * 2.2 + px * 0.45 + pz * 0.35) + 1.0) * amp;
+            store_f32(p + 4, wy);
+        }
+        athre_big_mark_dirty(big_sc);
+        store64(meta + 16, tick_m);
+    }
+
+    // Orbiting luminous cyan point light (O(1) uniform update, zero BVH rebuild!)
+    let pl_r: float = field_r * 0.48;
+    athre_big_set_point_light(big_sc, sin(t * 1.15) * pl_r, 3.6 + cos(t * 1.45) * 1.1, cos(t * 1.15) * pl_r,
+                              0.18, 0.78, 1.0, 14.0);
+    athre_big_set_time(big_sc, t);
+
+    let cm_free: int = cam_mode & 1;
+    if (cm_free == 1) {
+        let ex: float = ex_mm * 0.0001;
+        let ey: float = ey_mm * 0.0001;
+        let ez: float = ez_mm * 0.0001;
+        let yaw: float = yaw_m * 0.00001;
+        let pitch: float = pitch_m * 0.00001;
+        let cp: float = cos(pitch);
+        let fx: float = sin(yaw) * cp;
+        let fy: float = sin(pitch);
+        let fz: float = cos(yaw) * cp;
+        athre_big_set_camera(big_sc, ex, ey, ez, ex + fx, ey + fy, ez + fz, 54.0, aspect);
+    } else {
+        let orb_r: float = (n_parts <= 256) ? 13.0 : ((n_parts <= 1024) ? 18.0 : ((n_parts <= 2048) ? 22.0 : 26.0));
+        let orb_y: float = (n_parts <= 256) ? 4.4  : ((n_parts <= 1024) ? 5.8  : ((n_parts <= 2048) ? 7.0  : 8.4));
+        let cam_x: float = sin(t * 0.36) * orb_r;
+        let cam_z: float = cos(t * 0.36) * orb_r;
+        let cam_y: float = orb_y + sin(t * 0.28) * 1.6;
+        athre_big_set_camera(big_sc, cam_x, cam_y, cam_z, 0.0, 1.6, 0.0, 54.0, aspect);
+    }
+}
+
+// Dispatches ATHRE 3D/2D & pure-Atherium 2D shaders via Smart I/O GPU (0x98/0x97/0xA7-0xAD) with CPU fallback
 fn render_wath_frame(demo_id: int, tick_m: int, res_mode: int, use_gpu: int, cam_mode: int,
-                     ex_mm: int, ey_mm: int, ez_mm: int, yaw_m: int, pitch_m: int) {
+                     ex_mm: int, ey_mm: int, ez_mm: int, yaw_m: int, pitch_m: int,
+                     parts_cnt: int, noise_lvl: int) {
     let sc: int = heap_base() + 1048576; // 1 KiB Smart I/O scene block at 1 MiB
+    let big_sc: int = heap_base() + 2621440; // 536 KiB Big-Scene Engine buffer at 2.5 MiB
     let tick_i: int = tick_m / 1000;
     if (use_gpu == 1) {
         let gw: int = (res_mode == 3) ? 3840 : ((res_mode == 2) ? 1920 : ((res_mode == 1) ? 1280 : 320));
         let gh: int = (res_mode == 3) ? 2160 : ((res_mode == 2) ? 1080 : ((res_mode == 1) ? 720  : 180));
         if (demo_id == 0) {
-            _build_athre_3d_scene(sc, tick_m, cam_mode, ex_mm, ey_mm, ez_mm, yaw_m, pitch_m);
-            if (athre_render_3d_tiled_gpu(sc, sc + 4096, gw, gh) == 0) { return; }
+            if (parts_cnt > 15) {
+                let asp: float = (gw * 1.0) / (gh * 1.0);
+                _build_athre_big_scene(big_sc, parts_cnt, noise_lvl, tick_m, cam_mode, ex_mm, ey_mm, ez_mm, yaw_m, pitch_m, asp);
+                if (athre_big_render_gpu(big_sc, gw, gh) == 0) { return; }
+            } else {
+                _build_athre_3d_scene(sc, tick_m, cam_mode, ex_mm, ey_mm, ez_mm, yaw_m, pitch_m);
+                if (athre_render_3d_tiled_gpu(sc, sc + 4096, gw, gh) == 0) { return; }
+            }
         } else if (demo_id == 1) {
             _build_athre_2d_scene(sc, tick_m);
             if (athre_render_2d_gpu(sc, gw, gh) == 0) { return; }
@@ -563,6 +745,12 @@ fn render_wath_frame(demo_id: int, tick_m: int, res_mode: int, use_gpu: int, cam
     let h: int = (demo_id <= 1) ? ((res_mode >= 1) ? 180 : 135) : ((res_mode >= 2) ? 360 : ((res_mode == 1) ? 270 : 180));
     let fb: int = heap_base() + 1572864;
     if (demo_id == 0) {
+        if (parts_cnt > 15) {
+            let asp: float = (w * 1.0) / (h * 1.0);
+            _build_athre_big_scene(big_sc, parts_cnt, noise_lvl, tick_m, cam_mode, ex_mm, ey_mm, ez_mm, yaw_m, pitch_m, asp);
+            athre_big_render_cpu(big_sc, fb, w, h);
+            return;
+        }
         _build_athre_3d_scene(sc, tick_m, cam_mode, ex_mm, ey_mm, ez_mm, yaw_m, pitch_m);
         athre_render_3d_cpu(sc, fb, w, h);
         return;
