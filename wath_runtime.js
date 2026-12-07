@@ -1677,7 +1677,9 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
                      : `${stage.lastW}x${stage.lastH}`;
         const llTag = useReflex3D ? ' · Reflex' : '';
         const np = Number(state.parts) || 15;
-        const partsTag = (state.demo === '0' && np > 15) ? ` · ${np} parts (${np > 512 ? '64x64' : '32x32'} DDA · 3-Bounce)` : '';
+        const partsTag = (state.demo === '0')
+          ? ((np > 15) ? ` · ${np} parts (${np > 512 ? '64x64' : '32x32'} Jump-DDA · 3-Bounce SIMD16)` : ' · 15 parts (4-Bounce SIMD16)')
+          : '';
         const gpuTag = (rf.hasRealTimer && stage.lastBackend === 'athre-gpu') ? ` · GPU ${rf.realGpuMs.toFixed(1)} ms` : '';
         const modeTag = stage.lastBackend === 'athre-gpu'
           ? `ATHRE GPU (.athbin -> GLSL ES 3.00)${partsTag}${llTag}`
@@ -1811,6 +1813,16 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
           const r = app.invoke(['sieve', '200000']);
           const ms = (performance.now() - t0).toFixed(2);
           out.textContent = `${r.out.trim()} (wall: ${ms} ms in site.wath Wasm JIT)`;
+        }
+        return;
+      }
+      if (a === 'gcbench') {
+        const out = document.getElementById('wath-sieve-out');
+        if (out) {
+          const t0 = performance.now();
+          const r = app.invoke(['gcbench']);
+          const ms = (performance.now() - t0).toFixed(2);
+          out.textContent = `${r.out.trim()}\n(wall: ${ms} ms in site.wath Wasm JIT)`;
         }
         return;
       }

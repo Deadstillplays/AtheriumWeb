@@ -3,6 +3,7 @@
 // optimized VS+FS GLSL ES 3.00 (WATH_SEC_GPU) with FMA fusion & Smart I/O uniform blocks.
 
 use athre;
+use gc;
 
 fn _clamp255(v: int) -> int {
     if (v < 0) { return 0; }
@@ -462,9 +463,9 @@ fn _build_athre_3d_scene(sc: int, tick_m: int, cam_mode: int,
         athre_add_box_mat(sc, -3.45, 1.08, 0.20, 0.32, 1.08, 0.58,
                           0.16, 0.20, 0.28, 0.94, 0.04, 0.90, 0.0);
         athre_add_box_mat(sc, -2.55, 0.48, -1.55, 0.60, 0.48, 0.60,
-                          0.54, 0.32, 0.90, 0.58, 0.22, 0.65, 0.0);
+                          0.48, 0.28, 0.86, 0.44, 0.16, 0.18, 0.0);
         athre_add_box_mat(sc, 0.0, 0.24, 0.0, 1.10, 0.24, 1.10,
-                          0.14, 0.16, 0.21, 0.24, 0.42, 0.15, 0.0);
+                          0.09, 0.11, 0.16, 0.68, 0.06, 0.0, 0.0);
         athre_add_box_mat(sc, 0.0, 0.72, -3.25, 1.75, 0.72, 0.26,
                           0.78, 0.74, 0.68, 0.0, 0.95, 0.0, 0.0);
         athre_add_box_mat(sc, 2.45, 0.95, -1.25, 0.50, 0.95, 0.50,
@@ -859,4 +860,62 @@ fn run_wath_hash(ptr: int, len: int) {
     print("CRC32:  "); _print_hex32(crc); print("\n");
     print("FNV1a:  "); _print_hex64(fnv); print("\n");
     print("DJB2:   "); _print_hex32(djb); print("\n");
+}
+
+// Pure-Atherium Generational Garbage Collector v3 live stress benchmark inside site.wath
+fn run_wath_gcbench() {
+    let g: int = gc_init(heap_base() + 524288, 262144);
+    let sp: int = gc_scope_enter(g);
+    let root: int = gc_alloc_obj(g, 8, 8, 1);
+    gc_push_root(g, root);
+    // Allocate tenured survivor chain + cyclic graphs + high-churn nursery ephemerals
+    let prev: int = root;
+    for (let i: int = 0; i < 64; i += 1) {
+        let node: int = gc_alloc_obj(g, 2, 16, 2);
+        gc_write_ref(g, prev, 0, node);
+        prev = node;
+    }
+    gc_write_ref(g, prev, 1, root); // cycle back to root!
+    gc_collect_minor(g);
+    gc_collect_minor(g);            // promotes survivors to old gen (age 2)
+    let w_live: int = gc_alloc_weak(g, prev, 3);
+    gc_push_root(g, w_live);
+    let w_dead: int = gc_alloc_weak(g, gc_alloc_bytes(g, 48, 4), 3);
+    gc_push_root(g, w_dead);
+    // High-churn young allocation + old->young write barrier test
+    for (let round: int = 0; round < 6; round += 1) {
+        for (let k: int = 0; k < 400; k += 1) {
+            let tmp: int = gc_alloc_obj(g, 2, 24, 5);
+            gc_write_ref(g, tmp, 0, tmp); // ephemeral cycle
+        }
+        let fresh: int = gc_alloc_bytes(g, 32, 6);
+        gc_write_ref(g, root, 1, fresh); // old -> young write barrier!
+        gc_collect_minor(g);
+    }
+    let v1: int = gc_verify(g);
+    gc_collect(g);
+    let v2: int = gc_verify(g);
+    let ok_live: int = (gc_weak_get(w_live) == prev) ? 1 : 0;
+    let ok_dead: int = (gc_weak_get(w_dead) == 0) ? 1 : 0;
+    let minor_c: int = gc_minor_collections(g);
+    let major_c: int = gc_major_collections(g);
+    let prom: int    = gc_promoted_total(g);
+    let freed: int   = gc_freed_total(g);
+    let live_n: int  = gc_live_count(g);
+    let old_b: int   = gc_old_bytes(g);
+    gc_scope_exit(g, sp);
+    gc_collect(g);
+    let after_n: int = gc_live_count(g);
+    let v3: int      = gc_verify(g);
+    print("GC v3 Generational (16B hdr · 8 free bins · write barrier): ");
+    print((v1 == 0 && v2 == 0 && v3 == 0 && ok_live == 1 && ok_dead == 1 && after_n == 0) ? "PASS" : "FAIL");
+    print("\nminor="); print_int(minor_c);
+    print(" · major="); print_int(major_c);
+    print(" · promoted="); print_int(prom);
+    print(" · freed="); print_int(freed);
+    print(" · live_cycle="); print_int(live_n);
+    print(" (old="); print_int(old_b);
+    print("B) · after_scope="); print_int(after_n);
+    print(" · verify="); print_int(v1 + v2 + v3);
+    print("\n");
 }

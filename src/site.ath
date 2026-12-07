@@ -60,7 +60,7 @@ fn render_header(route_p: int, route_l: int, theme_p: int, theme_l: int, meta_p:
     print("<header class=\"header\">\n");
     print("  <div class=\"logo-cell\" data-wath-nav=\"home\"><img src=\"assets/atherium-logo.png\" alt=\"Atherium logo\"></div>\n");
     print("  <div class=\"title-cell\">\n");
-    print("    <div class=\"brand-row\"><h1 class=\"brand\">ATHERIUM / .ath</h1><span class=\"ver-pill\">v0.27.0 · WATH GPU</span></div>\n");
+    print("    <div class=\"brand-row\"><h1 class=\"brand\">ATHERIUM / .ath</h1><span class=\"ver-pill\">v0.28.0 · WATH GPU</span></div>\n");
     print("    <p class=\"sub\">Statically typed systems language built from a binary ISA &nbsp;|&nbsp; <a href=\"https://github.com/Deadstillplays/Atherium\" target=\"_blank\" rel=\"noopener\">Atherium</a> &middot; <a href=\"https://github.com/Deadstillplays/AtheriumExtra\" target=\"_blank\" rel=\"noopener\">AtheriumExtra</a> &middot; <a href=\"https://github.com/Deadstillplays/AtheriumStudio\" target=\"_blank\" rel=\"noopener\">Studio</a> &middot; <a href=\"https://github.com/Deadstillplays/AtheriumWeb\" target=\"_blank\" rel=\"noopener\">Web</a></p>\n");
     print("    <nav class=\"nav\">\n");
     _nav_link(route_p, route_l, "home",      "&gt;Overview");
@@ -119,9 +119,9 @@ fn render_home() {
     print("  </div>\n");
 
     print("  <div class=\"grid-3\">\n");
-    print("    <div class=\"card\"><span class=\"tag hi\">NEW · ATHRE</span><h4>ATHRE 2D &amp; 3D Renderer</h4><p>Unified pure-Atherium renderer (<code>runtime/athre</code>) with 3D raycasting, analytical shadows, reflections, AO, ACES tone mapping &amp; 2D dynamic lighting over a 1 KiB Smart I/O block.</p></div>\n");
-    print("    <div class=\"card\"><span class=\"tag hi\">NEW · 4K GPU</span><h4>Optimizing .athbin &rarr; GLSL Compiler</h4><p>9 compiler passes (VS uniform hoisting, FMA fusion, SROA, structured CFG, min/max if-conv, direct <code>u_io[64]</code>) compile pure Atherium shaders to native 1080p/4K WebGL2.</p></div>\n");
-    print("    <div class=\"card\"><span class=\"tag hi\">NEW · GC</span><h4>Opt-In Mark-and-Sweep GC</h4><p>Clean, zero-breakage pure-Atherium Garbage Collector in <code>runtime/gc</code> (<code>use gc;</code>) with scoped roots, cycle-safe tracing &amp; address-ordered free coalescing.</p></div>\n");
+    print("    <div class=\"card\"><span class=\"tag hi\">NEW · ATHRE v2</span><h4>4-Bounce PBR &amp; Jump-DDA</h4><p>Pure-Atherium 3D raytracer (<code>runtime/athre</code>) with unified 4-bounce SIMD16 PBR, 2-pass Chebyshev L&infin; Empty-Space Jump DDA, inline 2-prim cells, 2048&sup2; PCF shadows &amp; up to 4,000 parts.</p></div>\n");
+    print("    <div class=\"card\"><span class=\"tag hi\">NEW · 4K GPU</span><h4>Optimizing .athbin &rarr; GLSL Compiler</h4><p>All 9 shaders compile to 0-spill SIMD16/32 GLSL ES 3.00 with coalesced <code>vec4</code> texture caching, VS&rarr;FS I/O provenance, <code>abs()</code>/min/max if-conv &amp; dead-GPU Wasm pruning (&minus;53% <code>.wath</code>).</p></div>\n");
+    print("    <div class=\"card\"><span class=\"tag hi\">NEW · GC v3</span><h4>Pure-Atherium Generational GC</h4><p>From-scratch non-moving Generational GC in <code>runtime/gc</code> (<code>use gc;</code>) with 16B headers, O(1) write barrier &amp; remembered set, 8 segregated O(1) free bins, weak refs, pinning &amp; heap verifier.</p></div>\n");
     print("    <div class=\"card\"><span class=\"tag\">ARM64 + x64</span><h4>Zero-Libc Native ELF64</h4><p>Direct Linux x86-64 (AVX1/SSE2/BMI2) and AArch64 (NEON + LL/SC atomics) emitters with embedded freestanding runtime &amp; <code>&lt;= 1.0 ULP</code> zero-libm math.</p></div>\n");
     print("    <div class=\"card\"><span class=\"tag\">55 LIBS</span><h4>Core + AtheriumExtra</h4><p>25 essential core stdlibs live in <code>Atherium</code>; 30 extended modules (UI, audio, image, tensor, HTTP, regex, ECS) + plugins &amp; themes live in <code>AtheriumExtra</code>.</p></div>\n");
     print("    <div class=\"card\"><span class=\"tag\">IDE</span><h4>Atherium Studio</h4><p>100% pure-Atherium desktop IDE with OpenGL 3.3 / GLES 3.0 iGPU rendering, moveable Explorer/Terminal splitters, plugins, themes &amp; autocomplete.</p></div>\n");
@@ -190,12 +190,12 @@ fn render_features() {
     print("    <div class=\"card\"><span class=\"tag hi\">LAYER 2</span><h4>Modern Systems Language (.ath)</h4><p>Static typing, structs, enums, tagged unions, generics, <code>comptime</code> &amp; <code>comptime_table</code>, ownership/borrow checks, <code>defer</code>, <code>for i in a..b</code>, 128-bit SIMD, atomics, pure leaf expression inlining, and opt-in <code>runtime/gc</code>.</p></div>\n");
     print("    <div class=\"card\"><span class=\"tag hi\">LAYER 0 &amp; 1</span><h4>Hand-Designed ISA (.athasm / .athbin)</h4><p>Compact bytecode with 2-byte super-compact opcodes (<code>ZEXT32</code>, <code>LDSP4..FSTSP4</code>, <code>LDI4</code>), 1:1 reversible assembly/disassembly, and mandatory static verification (<code>athbin_verify</code>).</p></div>\n");
     print("    <div class=\"card\"><span class=\"tag hi\">WEB GPU + SIMD</span><h4>WebAtherium (.wath) v1.2</h4><p>CRC32-verified container bundling <code>ATHB</code> + per-function structured WebAssembly 1.0 SIMD128 (<code>0xFD</code>) + compiler-generated GLSL ES 3.00 GPU shaders (<code>WATH_SEC_GPU</code>) via <code>gpu_dispatch_2d</code>.</p></div>\n");
-    print("    <div class=\"card\"><span class=\"tag hi\">RUNTIME/GC</span><h4>Opt-In Pure-Atherium Garbage Collector</h4><p>Located cleanly in <code>Atherium/runtime/gc/</code> (<code>use gc;</code>). Iterative workstack mark-and-sweep over any guest RAM slab, scoped root frames, traceable ref slots, auto-GC threshold &amp; coalescing &mdash; zero impact on manual code.</p></div>\n");
+    print("    <div class=\"card\"><span class=\"tag hi\">RUNTIME/GC v3</span><h4>Generational Pure-Atherium GC</h4><p>Located cleanly in <code>Atherium/runtime/gc/</code> (<code>use gc;</code>). Compact 16-byte headers, young/old generations with O(1) write barrier &amp; remembered set, 8 segregated O(1) free bins, overflow-safe GRAY-bit marking, weak refs, pinning &amp; invariant verifier.</p></div>\n");
     print("    <div class=\"card\"><span class=\"tag\">NATIVE AOT</span><h4>Standalone x86-64 &amp; ARM64 ELF64</h4><p>Direct machine-code emitters (no GAS, no LD, no libc). Includes AVX1/SSE2 FP vectorization, runtime CPUID-gated BMI2, SIB+disp folding, 64-bit RMW instructions, known-bits BCE, and ARM64 NEON + LL/SC atomics.</p></div>\n");
     print("    <div class=\"card\"><span class=\"tag\">VM + JIT</span><h4>Sandboxed W^X JIT &amp; Zero-libm Math</h4><p>In-process W^X x86-64 JIT with AVX1/SSE2 vectorization and SSE4.2/ARMv8 hardware <code>CRC32C</code>, plus from-scratch <code>&lt;= 1.0 ULP</code> IEEE-754 transcendentals with bit-exact parity.</p></div>\n");
     print("  </div>\n");
 
-    print("  <h3 class=\"subhead\" style=\"margin-top:28px;\">&gt;Sample: Opt-In GC + GPU Shader Dispatch (Atherium v0.27.0)</h3>\n");
+    print("  <h3 class=\"subhead\" style=\"margin-top:28px;\">&gt;Sample: Generational GC v3 + GPU Shader Dispatch (Atherium v0.28.0)</h3>\n");
     print("  <div class=\"code-wrap\"><button type=\"button\" class=\"copy-btn\" data-wath-copy=\"1\">Copy</button><pre class=\"codebox\">use iostream;\n");
     print("use gc;\n\n");
     print("fn shade_wave(x: int, y: int, w: int, h: int, tick: int) -> int {\n");
@@ -206,9 +206,9 @@ fn render_features() {
     print("fn main() {\n");
     print("    let g: int = gc_init(heap_base(), 65_536);\n");
     print("    let sp: int = gc_scope_enter(g);\n");
-    print("    let node: int = gc_push_root(g, gc_alloc_obj(g, 2, 16)); // traceable GC object\n");
-    print("    gc_set_ref(node, 0, node);                               // cycle-safe!\n");
-    print("    gc_collect(g);\n");
+    print("    let node: int = gc_alloc_obj(g, 2, 16, 1); gc_push_root(g, node); // rooted GC object\n");
+    print("    gc_write_ref(g, node, 0, node);                             // O(1) write barrier + cycles!\n");
+    print("    gc_collect_minor(g);                                        // fast O(young) minor GC\n");
     print("    gc_scope_exit(g, sp);\n");
     print("    gpu_dispatch_2d(fn_addr(shade_wave), 3840, 2160, 0);     // 4K UHD GPU shader in .wath!\n");
     print("}</pre></div>\n");
@@ -271,11 +271,11 @@ fn render_wath_live(demo_id: int, meta_p: int, meta_l: int) {
     print("      <button type=\"button\" class=\"cat-pill\" data-wath-action=\"toggle-pad\" title=\"Toggle on-screen touch flight controls for mobile and tablets\">Touch Pad</button>\n");
     print("    </div>\n");
     print("    <div class=\"cat-pills\" id=\"wath-scale-row\">\n");
-    print("      <button type=\"button\" class=\"cat-pill active\" data-wath-parts=\"15\" title=\"15-part showcase (CPU-tiled 6-shader raycaster)\">15 Parts</button>\n");
-    print("      <button type=\"button\" class=\"cat-pill\" data-wath-parts=\"256\" title=\"256 analytical PBR parts (Deferred VisBuf + 2048^2 Sun PCF + 32x32 Spatial DDA Grid)\">256 Parts</button>\n");
-    print("      <button type=\"button\" class=\"cat-pill\" data-wath-parts=\"1024\" title=\"1,024 analytical PBR parts at native 4K UHD\">1024 Parts</button>\n");
-    print("      <button type=\"button\" class=\"cat-pill\" data-wath-parts=\"2048\" title=\"2,048 analytical PBR parts at native 4K UHD\">2048 Parts</button>\n");
-    print("      <button type=\"button\" class=\"cat-pill\" data-wath-parts=\"4000\" title=\"4,000 analytical PBR parts stress test\">4000 Parts</button>\n");
+    print("      <button type=\"button\" class=\"cat-pill active\" data-wath-parts=\"15\" title=\"15-part showcase (Unified 4-Bounce Physical PBR SIMD16)\">15 Parts</button>\n");
+    print("      <button type=\"button\" class=\"cat-pill\" data-wath-parts=\"256\" title=\"256 analytical PBR parts (Chebyshev Jump-DDA + Inline 2-Prim Cells + 2048^2 Sun PCF)\">256 Parts</button>\n");
+    print("      <button type=\"button\" class=\"cat-pill\" data-wath-parts=\"1024\" title=\"1,024 analytical PBR parts (64x64 Chebyshev Jump-DDA SIMD16) at native 4K UHD\">1024 Parts</button>\n");
+    print("      <button type=\"button\" class=\"cat-pill\" data-wath-parts=\"2048\" title=\"2,048 analytical PBR parts (64x64 Chebyshev Jump-DDA SIMD16) at native 4K UHD\">2048 Parts</button>\n");
+    print("      <button type=\"button\" class=\"cat-pill\" data-wath-parts=\"4000\" title=\"4,000 analytical PBR parts stress test (64x64 Chebyshev Jump-DDA SIMD16)\">4000 Parts</button>\n");
     print("      <button type=\"button\" class=\"cat-pill\" data-wath-noise=\"0\" title=\"Structured low-noise layout (0.2 jitter)\">Calm Noise</button>\n");
     print("      <button type=\"button\" class=\"cat-pill active\" data-wath-noise=\"1\" title=\"Medium organic cluster noise (0.6 jitter)\">Med Noise</button>\n");
     print("      <button type=\"button\" class=\"cat-pill\" data-wath-noise=\"2\" title=\"High chaotic 3D noise & dense overlaps (1.0 jitter)\">High Noise</button>\n");
@@ -303,14 +303,14 @@ fn render_wath_live(demo_id: int, meta_p: int, meta_l: int) {
     print("    <div class=\"card\">\n");
     print("      <h4>&gt;2. Live Pure-Atherium Hasher (CRC32 / FNV-1a / DJB2)</h4>\n");
     print("      <p style=\"margin-bottom:10px;\">Type anything below &mdash; every keystroke invokes <code>site.wath</code> via <code>arg_get</code> to hash in WebAssembly:</p>\n");
-    print("      <div class=\"filter-bar\" style=\"margin-bottom:10px;\"><span>&gt;</span><input id=\"wath-hash-input\" type=\"text\" value=\"Atherium v0.27.0\" autocomplete=\"off\"></div>\n");
+    print("      <div class=\"filter-bar\" style=\"margin-bottom:10px;\"><span>&gt;</span><input id=\"wath-hash-input\" type=\"text\" value=\"Atherium v0.28.0\" autocomplete=\"off\"></div>\n");
     print("      <pre id=\"wath-hash-out\" class=\"codebox\" style=\"min-height:92px;\"></pre>\n");
     print("    </div>\n");
     print("    <div class=\"card\">\n");
-    print("      <h4>&gt;3. Pure-Atherium Prime Sieve Benchmark</h4>\n");
-    print("      <p style=\"margin-bottom:12px;\">Runs a full Sieve of Eratosthenes up to <strong>200,000</strong> directly inside compiled <code>site.wath</code> linear memory:</p>\n");
-    print("      <button type=\"button\" class=\"btn primary\" data-wath-action=\"sieve\">Run 200,000 Prime Sieve in WATH</button>\n");
-    print("      <pre id=\"wath-sieve-out\" class=\"codebox\" style=\"margin-top:12px;min-height:74px;\">Click button to execute sieve inside site.wath...</pre>\n");
+    print("      <h4>&gt;3. Pure-Atherium Prime Sieve &amp; Generational GC v3 Benchmarks</h4>\n");
+    print("      <p style=\"margin-bottom:12px;\">Run a <strong>200,000 Prime Sieve</strong> or stress-test our from-scratch <strong>Generational GC v3</strong> (minor/major GC, cycles, weak refs, write barrier, heap verifier) live in <code>site.wath</code>:</p>\n");
+    print("      <div class=\"btn-row\" style=\"margin-bottom:0;\"><button type=\"button\" class=\"btn primary\" data-wath-action=\"sieve\">Run 200k Prime Sieve</button><button type=\"button\" class=\"btn\" data-wath-action=\"gcbench\">Run Generational GC v3 Stress</button></div>\n");
+    print("      <pre id=\"wath-sieve-out\" class=\"codebox\" style=\"margin-top:12px;min-height:74px;\">Click either button to execute live inside site.wath Wasm...</pre>\n");
     print("    </div>\n");
     print("  </div>\n");
 
@@ -485,7 +485,7 @@ fn render_license() {
 fn render_footer() {
     print("<hr class=\"ascii-rule dim\">\n");
     print("<footer>\n");
-    print("  <div class=\"foot-left\"><img src=\"assets/atherium-logo.png\" alt=\"Atherium\"><span>ATHERIUM v0.27.0 &mdash; Copyright (c) 2026 Deadstillplays &mdash; Rendered 100% in WebAtherium (.wath)</span></div>\n");
+    print("  <div class=\"foot-left\"><img src=\"assets/atherium-logo.png\" alt=\"Atherium\"><span>ATHERIUM v0.28.0 &mdash; Copyright (c) 2026 Deadstillplays &mdash; Rendered 100% in WebAtherium (.wath)</span></div>\n");
     print("  <div class=\"foot-links\"><a href=\"#wath\" data-wath-nav=\"wath\">ATHRE 4K</a> &nbsp;|&nbsp; <a href=\"#libraries\" data-wath-nav=\"libraries\">55 Libraries</a> &nbsp;|&nbsp; <a href=\"https://github.com/Deadstillplays/AtheriumExtra\" target=\"_blank\" rel=\"noopener\">AtheriumExtra</a> &nbsp;|&nbsp; <a href=\"#license\" data-wath-nav=\"license\">License v2.0</a></div>\n");
     print("</footer>\n");
     print("</div>\n");
@@ -539,6 +539,10 @@ fn main() {
     if (_str_eq_raw(cmd_p, cmd_l, "sieve")) {
         let ll: int = (argc > 1) ? arg_get(1, demo_p, 30) : 0;
         run_wath_sieve(_parse_int_raw(demo_p, ll, 200000));
+        return;
+    }
+    if (_str_eq_raw(cmd_p, cmd_l, "gcbench")) {
+        run_wath_gcbench();
         return;
     }
     if (_str_eq_raw(cmd_p, cmd_l, "hash")) {
