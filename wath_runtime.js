@@ -914,7 +914,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     lowLatency: true, // Direct zero-copy WebGL2 Reflex + raw unadjusted Pointer Lock camera
     touchPad: isCoarsePointer,
     theme: (() => { try { return localStorage.getItem('ath_theme') || 'auto'; } catch (_) { return 'auto'; } })(),
-    hashInput: 'Atherium v0.29.0',
+    hashInput: 'Atherium v0.30.0',
   };
   applyTheme(state.theme);
 
@@ -1709,7 +1709,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         const llTag = (useReflex3D ? ' · Reflex' : '') + (cam.spin ? ' · Spin' : '');
         const np = Number(state.parts) || 15;
         const partsTag = (state.demo === '0')
-          ? ((np > 15) ? ` · ${np} parts (VisBuf SIMD32 + Jump-DDA · OBB Rot)` : ' · 15 parts (4-Bounce SIMD16)')
+          ? ((np > 15) ? ` · ${np} parts (5-Bounce VisBuf + Jump-DDA · OBB Rot)` : ' · 15 parts (6-Bounce Mirror PBR)')
           : '';
         const gpuTag = (rf.hasRealTimer && stage.lastBackend === 'athre-gpu') ? ` · GPU ${rf.realGpuMs.toFixed(1)} ms` : '';
         const modeTag = stage.lastBackend === 'athre-gpu'
