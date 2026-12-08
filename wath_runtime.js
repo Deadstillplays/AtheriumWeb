@@ -351,50 +351,69 @@ export async function loadWath(url) {
           return 0n;
         }
         // SYS_GPU_SET_BUF (0xA8): Generic RGBA32F GPU buffer texture upload (TEXTURE0 -> u_gbuf)
-        //   R0=ptr, R1=n_vec4 (width=1024 texels, rows=ceil(n_vec4/1024))
-        //   Triple-buffered texture ring prevents in-flight GPU read-vs-write stalls during live animation!
+        //   R0=ptr, R1=n_vec4 | (dst_row << 32) | (flags << 48) (width=1024 texels)
+        //   flags=0: rotate triple-buffered texture ring & upload at dst_row (backwards-compatible default)
+        //   flags=1: upload dirty slice at dst_row into the CURRENT active ring slot
+        //   flags=2: broadcast static slice at dst_row into ALL 3 ring slots (one-time scene load!)
         if (id === 0xA8) {
           if (!curStage || !curStage.gl || curStage.contextLost) return -1n;
           const ptr = Number(r0) >>> 0;
-          const nVec4 = Number(r1) | 0;
+          const nVec4 = Number(r1 & 0xFFFFFFFFn) | 0;
+          const dstRow = Number((r1 >> 32n) & 0xFFFFn) | 0;
+          const bufFlags = Number((r1 >> 48n) & 0xFFFFn) | 0;
           if (nVec4 <= 0) return 0n;
           if (ptr + nVec4 * 16 > memBuf.byteLength) return -1n;
           const gl = curStage.gl;
           if (gl.isContextLost && gl.isContextLost()) { curStage.contextLost = true; return -1n; }
           const rows = (nVec4 + 1023) >> 10;
-          const slot = curStage.gbufIdx = (curStage.gbufIdx + 1) % 3;
-          gl.activeTexture(gl.TEXTURE0);
-          let tex = curStage.gbufRing[slot];
-          if (!tex || rows > curStage.gbufRows[slot]) {
-            if (tex) gl.deleteTexture(tex);
-            tex = gl.createTexture();
-            gl.bindTexture(gl.TEXTURE_2D, tex);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-            const allocRows = Math.max(rows, 16);
-            gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, 1024, allocRows);
-            curStage.gbufRing[slot] = tex;
-            curStage.gbufRows[slot] = allocRows;
-          } else {
-            gl.bindTexture(gl.TEXTURE_2D, tex);
+          const needRows = dstRow + rows;
+          if (!curStage.memF32 || curStage.memF32Buf !== memBuf) {
+            curStage.memF32Buf = memBuf;
+            curStage.memF32 = new Float32Array(memBuf);
           }
-          const fLen = nVec4 * 4;
-          if (!curStage.gbufView || curStage.gbufBuf !== memBuf || curStage.gbufPtr !== ptr || curStage.gbufLen !== fLen) {
-            curStage.gbufBuf = memBuf;
-            curStage.gbufPtr = ptr;
-            curStage.gbufLen = fLen;
-            curStage.gbufView = new Float32Array(memBuf, ptr, fLen);
-          }
-          const srcF32 = curStage.gbufView;
+          const srcF32 = curStage.memF32;
+          const baseF = ptr >>> 2;
           const fullRows = nVec4 >> 10;
           const rem = nVec4 & 1023;
-          if (fullRows > 0) {
-            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1024, fullRows, gl.RGBA, gl.FLOAT, srcF32, 0);
-          }
-          if (rem > 0) {
-            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, fullRows, rem, 1, gl.RGBA, gl.FLOAT, srcF32, fullRows * 4096);
+          const ensureSlot = (s) => {
+            let tex = curStage.gbufRing[s];
+            if (!tex || needRows > curStage.gbufRows[s]) {
+              if (tex) gl.deleteTexture(tex);
+              tex = gl.createTexture();
+              gl.bindTexture(gl.TEXTURE_2D, tex);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+              const allocRows = Math.max(needRows, 40);
+              gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, 1024, allocRows);
+              curStage.gbufRing[s] = tex;
+              curStage.gbufRows[s] = allocRows;
+            } else {
+              gl.bindTexture(gl.TEXTURE_2D, tex);
+            }
+          };
+          const uploadSub = () => {
+            if (fullRows > 0) {
+              gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, dstRow, 1024, fullRows, gl.RGBA, gl.FLOAT, srcF32, baseF);
+            }
+            if (rem > 0) {
+              gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, dstRow + fullRows, rem, 1, gl.RGBA, gl.FLOAT, srcF32, baseF + fullRows * 4096);
+            }
+          };
+          gl.activeTexture(gl.TEXTURE0);
+          if (bufFlags === 2) {
+            for (let s = 0; s < 3; s++) {
+              ensureSlot(s);
+              uploadSub();
+            }
+            if (curStage.gbufRing[curStage.gbufIdx]) {
+              gl.bindTexture(gl.TEXTURE_2D, curStage.gbufRing[curStage.gbufIdx]);
+            }
+          } else {
+            const slot = (bufFlags === 1) ? curStage.gbufIdx : (curStage.gbufIdx = (curStage.gbufIdx + 1) % 3);
+            ensureSlot(slot);
+            uploadSub();
           }
           return 0n;
         }
@@ -576,30 +595,51 @@ export async function loadWath(url) {
             curStage.ioGen++;
             if (id === 0xA7 && curStage.invColor) gl.invalidateFramebuffer(gl.FRAMEBUFFER, curStage.invColor);
           }
-          if (curStage.curVao !== curStage.tileVao) {
-            gl.bindVertexArray(curStage.tileVao);
-            curStage.curVao = curStage.tileVao;
-          }
-          const curVbo = curStage.tileVbos[curStage.tileSlot];
-          gl.bindBuffer(gl.ARRAY_BUFFER, curVbo);
-          if (curStage.tileOff + count > curStage.tileCap) {
-            if (count * 2 > curStage.tileCap) {
-              curStage.tileCap = count * 2;
-              for (let s = 0; s < curStage.tileVbos.length; s++) {
-                gl.bindBuffer(gl.ARRAY_BUFFER, curStage.tileVbos[s]);
+          if ((flags & 2) !== 0 && curStage.retainedVao && curStage.retainedVbo) {
+            // Generic GPU-resident retained instance VBO path (0 bytes IPC when bit2=0 and already uploaded!)
+            if (curStage.curVao !== curStage.retainedVao) {
+              gl.bindVertexArray(curStage.retainedVao);
+              curStage.curVao = curStage.retainedVao;
+            }
+            const needUpload = ((flags & 4) !== 0) || !curStage.retainedReady || curStage.retainedCount !== count || curStage.retainedPtr !== tilesPtr;
+            if (needUpload) {
+              gl.bindBuffer(gl.ARRAY_BUFFER, curStage.retainedVbo);
+              if (count > curStage.retainedCap) {
+                curStage.retainedCap = Math.max(count, 8192);
+                gl.bufferData(gl.ARRAY_BUFFER, curStage.retainedCap * 24, gl.DYNAMIC_DRAW);
+              }
+              gl.bufferSubData(gl.ARRAY_BUFFER, 0, u8, tilesPtr, tileBytes);
+              curStage.retainedReady = true;
+              curStage.retainedCount = count;
+              curStage.retainedPtr = tilesPtr;
+            }
+          } else {
+            const curVao = curStage.tileVaos[curStage.tileSlot];
+            if (curStage.curVao !== curVao) {
+              gl.bindVertexArray(curVao);
+              curStage.curVao = curVao;
+            }
+            const curVbo = curStage.tileVbos[curStage.tileSlot];
+            gl.bindBuffer(gl.ARRAY_BUFFER, curVbo);
+            if (curStage.tileOff + count > curStage.tileCap) {
+              if (count * 2 > curStage.tileCap) {
+                curStage.tileCap = count * 2;
+                for (let s = 0; s < curStage.tileVbos.length; s++) {
+                  gl.bindBuffer(gl.ARRAY_BUFFER, curStage.tileVbos[s]);
+                  gl.bufferData(gl.ARRAY_BUFFER, curStage.tileCap * 24, gl.STREAM_DRAW);
+                }
+                gl.bindBuffer(gl.ARRAY_BUFFER, curVbo);
+              } else {
                 gl.bufferData(gl.ARRAY_BUFFER, curStage.tileCap * 24, gl.STREAM_DRAW);
               }
-              gl.bindBuffer(gl.ARRAY_BUFFER, curVbo);
-            } else {
-              gl.bufferData(gl.ARRAY_BUFFER, curStage.tileCap * 24, gl.STREAM_DRAW);
+              curStage.tileOff = 0;
             }
-            curStage.tileOff = 0;
+            const byteOff = curStage.tileOff * 24;
+            gl.bufferSubData(gl.ARRAY_BUFFER, byteOff, u8, tilesPtr, tileBytes);
+            gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 24, byteOff);
+            gl.vertexAttribIPointer(1, 2, gl.UNSIGNED_INT, 24, byteOff + 16);
+            curStage.tileOff += count;
           }
-          const byteOff = curStage.tileOff * 24;
-          gl.bufferSubData(gl.ARRAY_BUFFER, byteOff, u8, tilesPtr, tileBytes);
-          gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 24, byteOff);
-          gl.vertexAttribIPointer(1, 2, gl.UNSIGNED_INT, 24, byteOff + 16);
-          curStage.tileOff += count;
           if (curStage.curProg !== entry.prog) {
             gl.useProgram(entry.prog);
             curStage.curProg = entry.prog;
@@ -969,7 +1009,12 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
           for (const b of activeStage.tileVbos) if (b) gl.deleteBuffer(b);
           activeStage.tileVbos = [];
         }
-        if (activeStage.tileVao) gl.deleteVertexArray(activeStage.tileVao);
+        if (activeStage.tileVaos) {
+          for (const va of activeStage.tileVaos) if (va) gl.deleteVertexArray(va);
+          activeStage.tileVaos = [];
+        }
+        if (activeStage.retainedVbo) gl.deleteBuffer(activeStage.retainedVbo);
+        if (activeStage.retainedVao) gl.deleteVertexArray(activeStage.retainedVao);
         if (activeStage.vao) gl.deleteVertexArray(activeStage.vao);
         for (const e of activeStage.glPrograms.values()) {
           if (e && e.prog) gl.deleteProgram(e.prog);
@@ -989,8 +1034,19 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       activeStage.cpuMsSum = 0;
       activeStage.dtCount = 0;
       activeStage.prevT = 0;
-      if (activeStage.reflex && activeStage.reflex.syncs && activeStage.gl) {
-        while (activeStage.reflex.syncs.length > 0) { try { activeStage.gl.deleteSync(activeStage.reflex.syncs.pop()); } catch (_) {} }
+      activeStage.frameSeq = 0;
+      if (activeStage.reflex) {
+        activeStage.reflex.hasRealTimer = false;
+        activeStage.reflex.realGpuMs = 0;
+        if (activeStage.reflex.syncs && activeStage.gl) {
+          while (activeStage.reflex.syncs.length > 0) { try { activeStage.gl.deleteSync(activeStage.reflex.syncs.pop()); } catch (_) {} }
+        }
+      }
+      if (activeStage.timerPending && activeStage.gl) {
+        while (activeStage.timerPending.length > 0) {
+          const item = activeStage.timerPending.pop();
+          try { activeStage.gl.deleteQuery(item.q || item); } catch (_) {}
+        }
       }
     }
   }
@@ -1060,15 +1116,26 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       g.disable(g.STENCIL_TEST);
       g.disable(g.CULL_FACE);
       const v = g.createVertexArray();
-      const tv = g.createVertexArray();
       const tcap = 32768;
+      const tvas = [g.createVertexArray(), g.createVertexArray(), g.createVertexArray()];
       const tbs = [g.createBuffer(), g.createBuffer(), g.createBuffer()];
-      g.bindVertexArray(tv);
       for (let s = 0; s < 3; s++) {
+        g.bindVertexArray(tvas[s]);
         g.bindBuffer(g.ARRAY_BUFFER, tbs[s]);
         g.bufferData(g.ARRAY_BUFFER, tcap * 24, g.STREAM_DRAW);
+        g.enableVertexAttribArray(0);
+        g.vertexAttribPointer(0, 4, g.FLOAT, false, 24, 0);
+        g.vertexAttribDivisor(0, 1);
+        g.enableVertexAttribArray(1);
+        g.vertexAttribIPointer(1, 2, g.UNSIGNED_INT, 24, 16);
+        g.vertexAttribDivisor(1, 1);
       }
-      g.bindBuffer(g.ARRAY_BUFFER, tbs[0]);
+      const rcap = 8192;
+      const rvao = g.createVertexArray();
+      const rvbo = g.createBuffer();
+      g.bindVertexArray(rvao);
+      g.bindBuffer(g.ARRAY_BUFFER, rvbo);
+      g.bufferData(g.ARRAY_BUFFER, rcap * 24, g.DYNAMIC_DRAW);
       g.enableVertexAttribArray(0);
       g.vertexAttribPointer(0, 4, g.FLOAT, false, 24, 0);
       g.vertexAttribDivisor(0, 1);
@@ -1076,14 +1143,15 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       g.vertexAttribIPointer(1, 2, g.UNSIGNED_INT, 24, 16);
       g.vertexAttribDivisor(1, 1);
       g.bindVertexArray(v);
-      return { vao: v, tileVao: tv, tileVbos: tbs, tileCap: tcap };
+      return { vao: v, tileVaos: tvas, tileVbos: tbs, tileCap: tcap, retainedVao: rvao, retainedVbo: rvbo, retainedCap: rcap };
     };
-    let vao = null, tileVao = null, tileVbos = [], tileCap = 32768;
+    let vao = null, tileVaos = [], tileVbos = [], tileCap = 32768, retainedVao = null, retainedVbo = null, retainedCap = 8192;
     let maxDim = 4096;
     let timerExt = null;
     if (gl) {
       const gs = initGlState(gl);
-      vao = gs.vao; tileVao = gs.tileVao; tileVbos = gs.tileVbos; tileCap = gs.tileCap;
+      vao = gs.vao; tileVaos = gs.tileVaos; tileVbos = gs.tileVbos; tileCap = gs.tileCap;
+      retainedVao = gs.retainedVao; retainedVbo = gs.retainedVbo; retainedCap = gs.retainedCap;
       try { timerExt = gl.getExtension('EXT_disjoint_timer_query_webgl2'); } catch (_) {}
       try {
         const mTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
@@ -1104,8 +1172,10 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     syncCanvasPills();
     const isMobileTbdr = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
     const stage = {
-      ctx2d, cv2d, gl, cvGl, vao, tileVao, tileVbos, tileSlot: 0, tileCap, tileOff: 0, curVao: vao, ioGen: 0, maxDim, contextLost: false,
-      curTarget: 0, gbufRing: [null, null, null], gbufRows: [0, 0, 0], gbufIdx: 2, gbufBuf: null, gbufPtr: -1, gbufLen: 0, gbufView: null,
+      ctx2d, cv2d, gl, cvGl, vao, tileVaos, tileVbos, tileSlot: 0, tileCap, tileOff: 0,
+      retainedVao, retainedVbo, retainedCap, retainedReady: false, retainedCount: 0, retainedPtr: -1,
+      curVao: vao, ioGen: 0, maxDim, contextLost: false,
+      curTarget: 0, gbufRing: [null, null, null], gbufRows: [0, 0, 0], gbufIdx: 2, memF32Buf: null, memF32: null,
       visFbo: null, visTex: null, visDrb: null, visW: 0, visH: 0, zeroU4: new Uint32Array(4),
       sunFbo: null, smapTex: null, sunW: 0, sunH: 0,
       timerExt, timerPool: [], timerPending: [], timerScheduled: false, frameSeq: 0,
@@ -1277,9 +1347,13 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         stage.glPrograms.clear();
         stage.curProg = null;
         stage.vao = null;
-        stage.tileVao = null;
+        stage.tileVaos = [];
         stage.tileVbos = [];
         stage.tileSlot = 0;
+        stage.retainedVao = null;
+        stage.retainedVbo = null;
+        stage.retainedReady = false;
+        stage.retainedCount = 0;
         stage.curVao = null;
         stage.tileOff = 0;
         stage.curTarget = 0;
@@ -1293,10 +1367,15 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         if (!stage.gl) return;
         const gs = initGlState(stage.gl);
         stage.vao = gs.vao;
-        stage.tileVao = gs.tileVao;
+        stage.tileVaos = gs.tileVaos;
         stage.tileVbos = gs.tileVbos;
         stage.tileSlot = 0;
         stage.tileCap = gs.tileCap;
+        stage.retainedVao = gs.retainedVao;
+        stage.retainedVbo = gs.retainedVbo;
+        stage.retainedCap = gs.retainedCap;
+        stage.retainedReady = false;
+        stage.retainedCount = 0;
         stage.curVao = gs.vao;
         stage.tileOff = 0;
         stage.glPrograms.clear();
@@ -1607,7 +1686,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const invokeTimed3D = () => {
       const g = stage.gl, ext = stage.timerExt;
       const seq = stage.frameSeq++;
-      const sampleThis = ((seq % 60) === 0);
+      // GPU timer queries can serialize the pipeline / demote zero-copy scanout on Intel+ANGLE: keep them rare.
+      const sampleThis = ((seq % 90) === 0);
       if (sampleThis && g && ext && !stage.contextLost && stage.timerPending.length < 2) {
         const q = stage.timerPool.length > 0 ? stage.timerPool.pop() : g.createQuery();
         g.beginQuery(ext.TIME_ELAPSED_EXT, q);
@@ -1738,7 +1818,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         const partsTag = (state.demo === '0')
           ? ((np > 15) ? ` · ${np} parts (5-Bounce VisBuf + Jump-DDA · OBB Rot)` : ' · 15 parts (6-Bounce Mirror PBR)')
           : '';
-        const gpuTag = (rf.hasRealTimer && stage.lastBackend === 'athre-gpu') ? ` · GPU ${rf.realGpuMs.toFixed(1)} ms` : '';
+        const gpuTag = ((rf.hasRealTimer && stage.lastBackend === 'athre-gpu') ? ` · GPU ${rf.realGpuMs.toFixed(1)} ms` : '')
+          + (performance.memory ? ` · JS ${(performance.memory.usedJSHeapSize / 1048576).toFixed(0)} MB` : '');
         const modeTag = stage.lastBackend === 'athre-gpu'
           ? `ATHRE GPU (.athbin -> GLSL ES 3.00)${partsTag}${llTag}`
           : stage.lastBackend === 'gpu'
@@ -1865,7 +1946,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const act = ev.target.closest('[data-wath-action]');
     if (act) {
       const a = act.getAttribute('data-wath-action');
-      if (a === 'toggle-anim') { cam.animate = !cam.animate; syncCanvasPills(); return; }
+      if (a === 'toggle-anim') { cam.animate = !cam.animate; syncCanvasPills(); resetFpsWindow(); return; }
       if (a === 'toggle-spin') {
         cam.spin = !cam.spin;
         if (cam.spin) { cam.mode = 1; cam.spinT = 0; cam.yaw = Math.PI; cam.pitch = -0.22; }

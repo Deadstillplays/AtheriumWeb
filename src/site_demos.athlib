@@ -683,14 +683,15 @@ fn _build_athre_big_scene(big_sc: int, n_parts: int, noise_lvl: int, tick_m: int
         // Live animated wave turbulence across parts + rotating 3D OBBs (O(N) Y-bounds refresh, ZERO BVH/EDT rebuild!)
         let n_cur: int = load32(big_sc + 260);
         let prim_base: int = athre_big_prim_base(big_sc);
+        let pext_base: int = athre_big_pext_base(big_sc);
         store_f32(prim_base + 4, 2.35 + sin(t * 1.8) * 0.35);
         let amp: float = 0.20 + nf * 0.55;
         for (let i: int = 2; i < n_cur; i += 4) {
-            let p: int = prim_base + i * 32;
+            let p: int = prim_base + i * 16;
             let px: float = load_f32(p + 0);
             let pz: float = load_f32(p + 8);
             let p3: float = load_f32(p + 12);
-            let min_y: float = (p3 < 0.0) ? load_f32(p + 16) : p3;
+            let min_y: float = (p3 < 0.0) ? load_f32(pext_base + i * 16) : p3;
             let wy: float = min_y + (sin(t * 2.2 + px * 0.45 + pz * 0.35) + 1.0) * amp;
             store_f32(p + 4, wy);
         }

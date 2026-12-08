@@ -10,5 +10,5 @@ if [ ! -x "$ATH_BIN" ]; then
 fi
 
 echo "=== Compiling src/site.ath -> site.wath (WebAtherium binary module) ==="
-"$ATH_BIN" wath --lib "$ATH_DIR/lib" --lib "$SCRIPT_DIR/src" "$SCRIPT_DIR/src/site.ath" -o "$SCRIPT_DIR/site.wath"
+"$ATH_BIN" wath --lib "$ATH_DIR/lib" --lib "$SCRIPT_DIR/src" --mem 6MiB "$SCRIPT_DIR/src/site.ath" -o "$SCRIPT_DIR/site.wath"
 ls -lh "$SCRIPT_DIR/site.wath"
