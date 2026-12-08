@@ -287,7 +287,6 @@ export async function loadWath(url) {
           const fragSrc = mod.gpuShaders.get(fnPc);
           if (!fragSrc) return -1n;
           const gl = curStage.gl;
-          if (gl.isContextLost && gl.isContextLost()) { curStage.contextLost = true; return -1n; }
           let entry = curStage.glPrograms.get(fnPc);
           if (entry === undefined) {
             entry = compileGpuProgram(gl, fragSrc);
@@ -364,7 +363,6 @@ export async function loadWath(url) {
           if (nVec4 <= 0) return 0n;
           if (ptr + nVec4 * 16 > memBuf.byteLength) return -1n;
           const gl = curStage.gl;
-          if (gl.isContextLost && gl.isContextLost()) { curStage.contextLost = true; return -1n; }
           const rows = (nVec4 + 1023) >> 10;
           const needRows = dstRow + rows;
           if (!curStage.memF32 || curStage.memF32Buf !== memBuf) {
@@ -432,7 +430,6 @@ export async function loadWath(url) {
             h = Math.max(16, (Math.floor(h * sc) & ~1));
           }
           const gl = curStage.gl;
-          if (gl.isContextLost && gl.isContextLost()) { curStage.contextLost = true; return -1n; }
           if (tgt === 0) {
             if (curStage.curTarget === 0 && curStage.lastW === w && curStage.lastH === h &&
                 curStage.cvGl.width === w && curStage.cvGl.height === h) {
@@ -559,7 +556,6 @@ export async function loadWath(url) {
           const fragSrc = mod.gpuShaders.get(fnPc);
           if (!fragSrc) return -1n;
           const gl = curStage.gl;
-          if (gl.isContextLost && gl.isContextLost()) { curStage.contextLost = true; return -1n; }
           let entry = curStage.glPrograms.get(fnPc);
           if (entry === undefined) {
             entry = compileGpuProgram(gl, fragSrc);
@@ -603,7 +599,10 @@ export async function loadWath(url) {
             }
             const needUpload = ((flags & 4) !== 0) || !curStage.retainedReady || curStage.retainedCount !== count || curStage.retainedPtr !== tilesPtr;
             if (needUpload) {
-              gl.bindBuffer(gl.ARRAY_BUFFER, curStage.retainedVbo);
+              if (curStage.curArrayBuf !== curStage.retainedVbo) {
+                gl.bindBuffer(gl.ARRAY_BUFFER, curStage.retainedVbo);
+                curStage.curArrayBuf = curStage.retainedVbo;
+              }
               if (count > curStage.retainedCap) {
                 curStage.retainedCap = Math.max(count, 8192);
                 gl.bufferData(gl.ARRAY_BUFFER, curStage.retainedCap * 24, gl.DYNAMIC_DRAW);
@@ -614,13 +613,17 @@ export async function loadWath(url) {
               curStage.retainedPtr = tilesPtr;
             }
           } else {
-            const curVao = curStage.tileVaos[curStage.tileSlot];
+            const slot = curStage.tileSlot;
+            const curVao = curStage.tileVaos[slot];
             if (curStage.curVao !== curVao) {
               gl.bindVertexArray(curVao);
               curStage.curVao = curVao;
             }
-            const curVbo = curStage.tileVbos[curStage.tileSlot];
-            gl.bindBuffer(gl.ARRAY_BUFFER, curVbo);
+            const curVbo = curStage.tileVbos[slot];
+            if (curStage.curArrayBuf !== curVbo) {
+              gl.bindBuffer(gl.ARRAY_BUFFER, curVbo);
+              curStage.curArrayBuf = curVbo;
+            }
             if (curStage.tileOff + count > curStage.tileCap) {
               if (count * 2 > curStage.tileCap) {
                 curStage.tileCap = count * 2;
@@ -629,6 +632,7 @@ export async function loadWath(url) {
                   gl.bufferData(gl.ARRAY_BUFFER, curStage.tileCap * 24, gl.STREAM_DRAW);
                 }
                 gl.bindBuffer(gl.ARRAY_BUFFER, curVbo);
+                curStage.curArrayBuf = curVbo;
               } else {
                 gl.bufferData(gl.ARRAY_BUFFER, curStage.tileCap * 24, gl.STREAM_DRAW);
               }
@@ -636,8 +640,11 @@ export async function loadWath(url) {
             }
             const byteOff = curStage.tileOff * 24;
             gl.bufferSubData(gl.ARRAY_BUFFER, byteOff, u8, tilesPtr, tileBytes);
-            gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 24, byteOff);
-            gl.vertexAttribIPointer(1, 2, gl.UNSIGNED_INT, 24, byteOff + 16);
+            if (curStage.tileLastOff[slot] !== byteOff) {
+              gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 24, byteOff);
+              gl.vertexAttribIPointer(1, 2, gl.UNSIGNED_INT, 24, byteOff + 16);
+              curStage.tileLastOff[slot] = byteOff;
+            }
             curStage.tileOff += count;
           }
           if (curStage.curProg !== entry.prog) {
@@ -985,9 +992,14 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       if (activeStage.cleanupKeys) activeStage.cleanupKeys();
       const gl = activeStage.gl;
       if (gl) {
-        if (activeStage.timerPending) {
-          for (const item of activeStage.timerPending) { try { gl.deleteQuery(item.q || item); } catch (_) {} }
-          activeStage.timerPending.length = 0;
+        if (activeStage.timerRing) {
+          for (let i = 0; i < activeStage.timerRing.length; i++) {
+            const slot = activeStage.timerRing[i];
+            if (slot && slot.q) { try { gl.deleteQuery(slot.q); } catch (_) {} slot.q = null; }
+          }
+          activeStage.timerHead = 0;
+          activeStage.timerTail = 0;
+          activeStage.timerCount = 0;
         }
         if (activeStage.timerPool) {
           for (const q of activeStage.timerPool) { try { gl.deleteQuery(q); } catch (_) {} }
@@ -1042,11 +1054,14 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
           while (activeStage.reflex.syncs.length > 0) { try { activeStage.gl.deleteSync(activeStage.reflex.syncs.pop()); } catch (_) {} }
         }
       }
-      if (activeStage.timerPending && activeStage.gl) {
-        while (activeStage.timerPending.length > 0) {
-          const item = activeStage.timerPending.pop();
-          try { activeStage.gl.deleteQuery(item.q || item); } catch (_) {}
+      if (activeStage.timerRing && activeStage.gl) {
+        for (let i = 0; i < activeStage.timerRing.length; i++) {
+          const slot = activeStage.timerRing[i];
+          if (slot && slot.q) { try { activeStage.gl.deleteQuery(slot.q); } catch (_) {} slot.q = null; }
         }
+        activeStage.timerHead = 0;
+        activeStage.timerTail = 0;
+        activeStage.timerCount = 0;
       }
     }
   }
@@ -1172,13 +1187,13 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     syncCanvasPills();
     const isMobileTbdr = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
     const stage = {
-      ctx2d, cv2d, gl, cvGl, vao, tileVaos, tileVbos, tileSlot: 0, tileCap, tileOff: 0,
+      ctx2d, cv2d, gl, cvGl, vao, tileVaos, tileVbos, tileSlot: 0, tileCap, tileOff: 0, tileLastOff: [0, 0, 0],
       retainedVao, retainedVbo, retainedCap, retainedReady: false, retainedCount: 0, retainedPtr: -1,
-      curVao: vao, ioGen: 0, maxDim, contextLost: false,
+      curVao: vao, curArrayBuf: null, ioGen: 0, maxDim, contextLost: false,
       curTarget: 0, gbufRing: [null, null, null], gbufRows: [0, 0, 0], gbufIdx: 2, memF32Buf: null, memF32: null,
       visFbo: null, visTex: null, visDrb: null, visW: 0, visH: 0, zeroU4: new Uint32Array(4),
       sunFbo: null, smapTex: null, sunW: 0, sunH: 0,
-      timerExt, timerPool: [], timerPending: [], timerScheduled: false, frameSeq: 0,
+      timerExt, timerPool: [], timerRing: [{ q: null, frame: 0 }, { q: null, frame: 0 }], timerHead: 0, timerTail: 0, timerCount: 0, timerScheduled: false, frameSeq: 0,
       invColor: (isMobileTbdr && gl && typeof gl.invalidateFramebuffer === 'function') ? [gl.COLOR] : null,
       reflex: { syncs: [], realGpuMs: 0, hasRealTimer: false },
       glPrograms: new Map(), curProg: null,
@@ -1192,7 +1207,11 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const fpsEl = document.getElementById('wath-fps');
     lastFpsT = performance.now();
     fpsFrames = 0;
-    const frameArgs = ['frame', state.demo, '0', state.res, state.backend, '0', '0', '26500', '78000', '314159', '-20000', state.parts, state.noise];
+    // Pre-allocated packed frame arg tuples (zero per-frame array allocation, pure Smi integers):
+    //   Orbit: ['f', cfg, tick_m] (3 args -> skips all 5 camera syscalls)
+    //   Fly:   ['f', cfg, tick_m, ex, ey, ez, yaw, pitch] (8 args -> 100% register-passed)
+    const frameArgsOrbit = ['f', 0, 0];
+    const frameArgsFly   = ['f', 0, 0, 0, 0, 0, 0, 0];
 
     // --- Free-Fly WASD + Mouse/Touch Look camera control (ATHRE 3D) ---
     const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -1342,7 +1361,10 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       onCtxLost = (e) => {
         e.preventDefault();
         stage.contextLost = true;
-        stage.timerPending.length = 0;
+        for (let i = 0; i < stage.timerRing.length; i++) stage.timerRing[i].q = null;
+        stage.timerHead = 0;
+        stage.timerTail = 0;
+        stage.timerCount = 0;
         stage.timerPool.length = 0;
         stage.glPrograms.clear();
         stage.curProg = null;
@@ -1350,11 +1372,13 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         stage.tileVaos = [];
         stage.tileVbos = [];
         stage.tileSlot = 0;
+        stage.tileLastOff = [0, 0, 0];
         stage.retainedVao = null;
         stage.retainedVbo = null;
         stage.retainedReady = false;
         stage.retainedCount = 0;
         stage.curVao = null;
+        stage.curArrayBuf = null;
         stage.tileOff = 0;
         stage.curTarget = 0;
         stage.gbufRing = [null, null, null]; stage.gbufRows = [0, 0, 0]; stage.gbufIdx = 2;
@@ -1371,12 +1395,14 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         stage.tileVbos = gs.tileVbos;
         stage.tileSlot = 0;
         stage.tileCap = gs.tileCap;
+        stage.tileLastOff = [0, 0, 0];
         stage.retainedVao = gs.retainedVao;
         stage.retainedVbo = gs.retainedVbo;
         stage.retainedCap = gs.retainedCap;
         stage.retainedReady = false;
         stage.retainedCount = 0;
         stage.curVao = gs.vao;
+        stage.curArrayBuf = null;
         stage.tileOff = 0;
         stage.glPrograms.clear();
         stage.curProg = null;
@@ -1455,6 +1481,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       let lastMouseX = 0;
       let lastMouseY = 0;
       let wasLocked = false;
+      const singleEv = [null];
 
       const releaseMouseDrag = () => {
         const locked = (document.pointerLockElement === cv);
@@ -1495,7 +1522,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         const now = performance.now();
         if (!isRaw && now - lastRawT < 100) return;
         const samples = (typeof e.getCoalescedEvents === 'function') ? e.getCoalescedEvents() : null;
-        const list = (samples && samples.length > 0) ? samples : [e];
+        let list = samples;
+        if (!list || list.length === 0) { singleEv[0] = e; list = singleEv; }
         let totDx = 0, totDy = 0;
         if (locked) {
           for (let i = 0; i < list.length; i++) {
@@ -1604,7 +1632,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         const p = ptrs.get(e.pointerId);
         if (!p) return;
         const samples = (typeof e.getCoalescedEvents === 'function') ? e.getCoalescedEvents() : null;
-        const list = (samples && samples.length > 0) ? samples : [e];
+        let list = samples;
+        if (!list || list.length === 0) { singleEv[0] = e; list = singleEv; }
         let totDx = 0, totDy = 0;
         for (let i = 0; i < list.length; i++) {
           const ev = list[i];
@@ -1659,18 +1688,20 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const drainGpuTimers = () => {
       stage.timerScheduled = false;
       const g = stage.gl, ext = stage.timerExt, rf = stage.reflex;
-      if (!g || !ext || stage.contextLost || activeStage !== stage || stage.timerPending.length === 0) return;
+      if (!g || !ext || stage.contextLost || activeStage !== stage || stage.timerCount === 0) return;
       let checkedDisjoint = false, disjoint = false;
-      while (stage.timerPending.length > 0) {
-        const item = stage.timerPending[0];
-        if (stage.frameSeq - item.frame < 6) break;
-        const q = item.q;
-        if (!g.getQueryParameter(q, g.QUERY_RESULT_AVAILABLE)) break;
+      while (stage.timerCount > 0) {
+        const slot = stage.timerRing[stage.timerHead];
+        if (stage.frameSeq - slot.frame < 6) break;
+        const q = slot.q;
+        if (!q || !g.getQueryParameter(q, g.QUERY_RESULT_AVAILABLE)) break;
         if (!checkedDisjoint) {
           disjoint = g.getParameter(ext.GPU_DISJOINT_EXT);
           checkedDisjoint = true;
         }
-        stage.timerPending.shift();
+        slot.q = null;
+        stage.timerHead = (stage.timerHead + 1) & 1;
+        stage.timerCount--;
         if (!disjoint) {
           const ns = g.getQueryParameter(q, g.QUERY_RESULT);
           if (ns > 0 && ns < 200e6) {
@@ -1683,19 +1714,23 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         else g.deleteQuery(q);
       }
     };
-    const invokeTimed3D = () => {
+    const invokeTimed3D = (args) => {
       const g = stage.gl, ext = stage.timerExt;
       const seq = stage.frameSeq++;
       // GPU timer queries can serialize the pipeline / demote zero-copy scanout on Intel+ANGLE: keep them rare.
       const sampleThis = ((seq % 90) === 0);
-      if (sampleThis && g && ext && !stage.contextLost && stage.timerPending.length < 2) {
+      if (sampleThis && g && ext && !stage.contextLost && stage.timerCount < 2) {
         const q = stage.timerPool.length > 0 ? stage.timerPool.pop() : g.createQuery();
         g.beginQuery(ext.TIME_ELAPSED_EXT, q);
-        app.invokeFrame(frameArgs, stage);
+        app.invokeFrame(args, stage);
         g.endQuery(ext.TIME_ELAPSED_EXT);
-        stage.timerPending.push({ q, frame: seq });
+        const slot = stage.timerRing[stage.timerTail];
+        slot.q = q;
+        slot.frame = seq;
+        stage.timerTail = (stage.timerTail + 1) & 1;
+        stage.timerCount++;
       } else {
-        app.invokeFrame(frameArgs, stage);
+        app.invokeFrame(args, stage);
       }
     };
 
@@ -1763,26 +1798,34 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         stage.tileSlot = (stage.tileSlot + 1) % stage.tileVbos.length;
         stage.tileOff = 0;
       }
-      frameArgs[1] = state.demo;
       const activeTick = isPaused3d ? cam.frozenTick : frameTick;
-      frameArgs[2] = Math.round(activeTick * 1000);
-      frameArgs[3] = state.res;
-      frameArgs[4] = state.backend;
+      const tickMm = Math.round(activeTick * 1000);
       const cm = (cam.mode ? 1 : 0) | (cam.animate ? 2 : 0);
-      frameArgs[5] = cm;
+      const cfg = ((Number(state.demo) | 0) & 15)
+        | (((Number(state.res) | 0) & 7) << 4)
+        | (((Number(state.backend) | 0) & 1) << 7)
+        | ((cm & 15) << 8)
+        | (((Number(state.noise) | 0) & 7) << 12)
+        | (((Number(state.parts) | 0) & 32767) << 16);
+      let activeArgs;
       if (cam.mode) {
-        frameArgs[6]  = Math.round(cam.ex * 10000);
-        frameArgs[7]  = Math.round(cam.ey * 10000);
-        frameArgs[8]  = Math.round(cam.ez * 10000);
-        frameArgs[9]  = Math.round(cam.yaw * 100000);
-        frameArgs[10] = Math.round(cam.pitch * 100000);
-      }
-      frameArgs[11] = state.parts;
-      frameArgs[12] = state.noise;
-      if (state.demo === '0' && state.backend === '1') {
-        invokeTimed3D();
+        frameArgsFly[1] = cfg;
+        frameArgsFly[2] = tickMm;
+        frameArgsFly[3] = Math.round(cam.ex * 10000);
+        frameArgsFly[4] = Math.round(cam.ey * 10000);
+        frameArgsFly[5] = Math.round(cam.ez * 10000);
+        frameArgsFly[6] = Math.round(cam.yaw * 100000);
+        frameArgsFly[7] = Math.round(cam.pitch * 100000);
+        activeArgs = frameArgsFly;
       } else {
-        app.invokeFrame(frameArgs, stage);
+        frameArgsOrbit[1] = cfg;
+        frameArgsOrbit[2] = tickMm;
+        activeArgs = frameArgsOrbit;
+      }
+      if (state.demo === '0' && state.backend === '1') {
+        invokeTimed3D(activeArgs);
+      } else {
+        app.invokeFrame(activeArgs, stage);
       }
 
       const now = performance.now();
@@ -1849,7 +1892,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         stage.cpuMsSum = 0;
         lastFpsT = now;
         // Read back completed GPU timer queries strictly AFTER rAF work on a separate macrotask!
-        if (stage.timerPending.length > 0 && !stage.timerScheduled) {
+        if (stage.timerCount > 0 && !stage.timerScheduled) {
           stage.timerScheduled = true;
           setTimeout(drainGpuTimers, 0);
         }

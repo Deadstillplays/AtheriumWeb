@@ -507,6 +507,30 @@ fn main() {
     let argc: int = arg_count();
     let cmd_l: int = (argc > 0) ? arg_get(0, cmd_p, 60) : 0;
 
+    // Fast-path packed frame dispatch ('f', cfg, tick_m [, ex, ey, ez, yaw, pitch])
+    // 3 args in Auto-Orbit (zero camera syscalls) / 8 args in Free-Fly (100% register-passed)
+    if (cmd_l == 1 && load8(cmd_p) == 102) {
+        let cl: int = (argc > 1) ? arg_get(1, demo_p, 30)  : 0;
+        let tl: int = (argc > 2) ? arg_get(2, theme_p, 30) : 0;
+        let cfg: int = _parse_int_raw(demo_p, cl, 987296); // default: demo=0, res=2, gpu=1, cam=0, noise=1, parts=15
+        let tick_m: int = _parse_int_raw(theme_p, tl, 0);
+        if (argc > 7) {
+            let exl: int = arg_get(3, query_p, 30);
+            let eyl: int = arg_get(4, query_p + 32, 30);
+            let ezl: int = arg_get(5, query_p + 64, 30);
+            let cyl: int = arg_get(6, query_p + 96, 30);
+            let cpl: int = arg_get(7, query_p + 128, 30);
+            render_wath_frame(cfg, tick_m,
+                              _parse_int_raw(query_p, exl, 0),
+                              _parse_int_raw(query_p + 32, eyl, 26500),
+                              _parse_int_raw(query_p + 64, ezl, 78000),
+                              _parse_int_raw(query_p + 96, cyl, 314159),
+                              _parse_int_raw(query_p + 128, cpl, -20000));
+        } else {
+            render_wath_frame(cfg, tick_m, 0, 26500, 78000, 314159, -20000);
+        }
+        return;
+    }
     if (_str_eq_raw(cmd_p, cmd_l, "styles")) {
         emit_styles();
         return;
@@ -524,18 +548,19 @@ fn main() {
         let cpl: int = (argc > 10) ? arg_get(10, query_p + 160, 30) : 0;
         let ptl: int = (argc > 11) ? arg_get(11, query_p + 192, 30) : 0;
         let nll: int = (argc > 12) ? arg_get(12, query_p + 224, 30) : 0;
-        render_wath_frame(_parse_int_raw(demo_p, dl, 0),
+        let cfg: int = (_parse_int_raw(demo_p, dl, 0) & 15)
+                     | ((_parse_int_raw(cat_p, rl, 2) & 7) << 4)
+                     | ((_parse_int_raw(back_p, bl, 1) & 1) << 7)
+                     | ((_parse_int_raw(query_p, cml, 0) & 15) << 8)
+                     | ((_parse_int_raw(query_p + 224, nll, 1) & 7) << 12)
+                     | ((_parse_int_raw(query_p + 192, ptl, 15) & 32767) << 16);
+        render_wath_frame(cfg,
                           _parse_int_raw(theme_p, tl, 0),
-                          _parse_int_raw(cat_p, rl, 2),
-                          _parse_int_raw(back_p, bl, 1),
-                          _parse_int_raw(query_p, cml, 0),
                           _parse_int_raw(query_p + 32, exl, 0),
                           _parse_int_raw(query_p + 64, eyl, 26500),
                           _parse_int_raw(query_p + 96, ezl, 78000),
                           _parse_int_raw(query_p + 128, cyl, 314159),
-                          _parse_int_raw(query_p + 160, cpl, -20000),
-                          _parse_int_raw(query_p + 192, ptl, 15),
-                          _parse_int_raw(query_p + 224, nll, 1));
+                          _parse_int_raw(query_p + 160, cpl, -20000));
         return;
     }
     if (_str_eq_raw(cmd_p, cmd_l, "sieve")) {

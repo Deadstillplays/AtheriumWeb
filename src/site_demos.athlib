@@ -549,9 +549,15 @@ fn _big_hash_f(seed: int) -> float {
     return (h * 1.0) * 0.000015259022;
 }
 
-// Pure-Atherium Multi-Scale 256 - 4,000 Analytical PBR Parts Scene Builder (Calm / Medium / High Noise)
-fn _build_athre_big_scene(big_sc: int, n_parts: int, noise_lvl: int, tick_m: int, cam_mode: int,
-                          ex_mm: int, ey_mm: int, ez_mm: int, yaw_m: int, pitch_m: int, aspect: float) {
+// Pure-Atherium Multi-Scale 256 - 8,000 Analytical PBR Parts Scene Builder (Calm / Medium / High Noise)
+// Packed cfg (<= 8 register args, zero stack-arg spilling):
+//   bits 0..3: demo_id | bits 4..6: res_mode | bit 7: use_gpu | bits 8..11: cam_mode | bits 12..14: noise_lvl | bits 16..30: parts_cnt
+fn _build_athre_big_scene(big_sc: int, cfg: int, tick_m: int,
+                          ex_mm: int, ey_mm: int, ez_mm: int, yaw_m: int, pitch_m: int) {
+    let n_parts: int = (cfg >>> 16) & 32767;
+    let noise_lvl: int = (cfg >>> 12) & 7;
+    let cam_mode: int = (cfg >>> 8) & 15;
+    let aspect: float = 1.7777778;
     let t: float = tick_m * 0.000025;
     let meta: int = big_sc - 64;
     let cur_mag: int = load64(meta + 0);
@@ -734,9 +740,13 @@ fn _build_athre_big_scene(big_sc: int, n_parts: int, noise_lvl: int, tick_m: int
 }
 
 // Dispatches ATHRE 3D/2D & pure-Atherium 2D shaders via Smart I/O GPU (0x98/0x97/0xA7-0xAD) with CPU fallback
-fn render_wath_frame(demo_id: int, tick_m: int, res_mode: int, use_gpu: int, cam_mode: int,
-                     ex_mm: int, ey_mm: int, ez_mm: int, yaw_m: int, pitch_m: int,
-                     parts_cnt: int, noise_lvl: int) {
+// Packed 7-arg signature (100% in registers r0..r6, zero guest stack-arg spilling)
+fn render_wath_frame(cfg: int, tick_m: int, ex_mm: int, ey_mm: int, ez_mm: int, yaw_m: int, pitch_m: int) {
+    let demo_id: int   = cfg & 15;
+    let res_mode: int  = (cfg >>> 4) & 7;
+    let use_gpu: int   = (cfg >>> 7) & 1;
+    let cam_mode: int  = (cfg >>> 8) & 15;
+    let parts_cnt: int = (cfg >>> 16) & 32767;
     let sc: int = heap_base() + 1048576; // 1 KiB Smart I/O scene block at 1 MiB
     let big_sc: int = heap_base() + 2621440; // 1.1 MiB Big-Scene Engine buffer (up to 8,192 parts) at 2.5 MiB
     let tick_i: int = tick_m / 1000;
@@ -745,8 +755,7 @@ fn render_wath_frame(demo_id: int, tick_m: int, res_mode: int, use_gpu: int, cam
         let gh: int = (res_mode == 3) ? 2160 : ((res_mode == 2) ? 1080 : ((res_mode == 1) ? 720  : 180));
         if (demo_id == 0) {
             if (parts_cnt > 15) {
-                let asp: float = (gw * 1.0) / (gh * 1.0);
-                _build_athre_big_scene(big_sc, parts_cnt, noise_lvl, tick_m, cam_mode, ex_mm, ey_mm, ez_mm, yaw_m, pitch_m, asp);
+                _build_athre_big_scene(big_sc, cfg, tick_m, ex_mm, ey_mm, ez_mm, yaw_m, pitch_m);
                 if (athre_big_render_gpu(big_sc, gw, gh) == 0) { return; }
             } else {
                 _build_athre_3d_scene(sc, tick_m, cam_mode, ex_mm, ey_mm, ez_mm, yaw_m, pitch_m);
@@ -766,8 +775,7 @@ fn render_wath_frame(demo_id: int, tick_m: int, res_mode: int, use_gpu: int, cam
     let fb: int = heap_base() + 1572864;
     if (demo_id == 0) {
         if (parts_cnt > 15) {
-            let asp: float = (w * 1.0) / (h * 1.0);
-            _build_athre_big_scene(big_sc, parts_cnt, noise_lvl, tick_m, cam_mode, ex_mm, ey_mm, ez_mm, yaw_m, pitch_m, asp);
+            _build_athre_big_scene(big_sc, cfg, tick_m, ex_mm, ey_mm, ez_mm, yaw_m, pitch_m);
             athre_big_render_cpu(big_sc, fb, w, h);
             return;
         }
