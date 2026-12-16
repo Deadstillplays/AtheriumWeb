@@ -27,6 +27,15 @@ fn _parse_int_raw(p: int, n: int, fallback: int) -> int {
     return neg ? (0 - v) : v;
 }
 
+fn _print_html_char(ch: int) {
+    if (ch == 38) { print("&amp;"); }
+    else if (ch == 60) { print("&lt;"); }
+    else if (ch == 62) { print("&gt;"); }
+    else if (ch == 34) { print("&quot;"); }
+    else if (ch == 39) { print("&#39;"); }
+    else { print_char(ch); }
+}
+
 // Print field k (0-indexed) from pipe-delimited buffer ("crc|total|wasm|athb|pages|ms|gpu_cnt")
 fn _print_pipe_field(p: int, n: int, idx: int) {
     let cur: int = 0;
@@ -34,7 +43,7 @@ fn _print_pipe_field(p: int, n: int, idx: int) {
     for (let i: int = 0; i <= n; i += 1) {
         if (i == n || load8(p + i) == 124) {
             if (cur == idx) {
-                for (let k: int = start; k < i; k += 1) { print_char(load8(p + k) & 255); }
+                for (let k: int = start; k < i; k += 1) { _print_html_char(load8(p + k) & 255); }
                 return;
             }
             cur += 1;

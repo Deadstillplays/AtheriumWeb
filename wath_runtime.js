@@ -11,18 +11,23 @@ void main() {
   gl_Position = vec4(p, 0.0, 1.0);
 }`;
 
+const CRC32_TABLE = Uint32Array.from({ length: 256 }, (_, byte) => {
+  let c = byte;
+  for (let bit = 0; bit < 8; bit++) c = (c >>> 1) ^ ((c & 1) ? 0xEDB88320 : 0);
+  return c;
+});
+
 export function wathCrc32(bytes) {
   let crc = 0xFFFFFFFF;
-  for (let i = 0; i < bytes.length; i++) {
-    crc ^= bytes[i];
-    for (let b = 0; b < 8; b++) crc = (crc & 1) ? ((crc >>> 1) ^ 0xEDB88320) : (crc >>> 1);
-  }
+  for (let i = 0; i < bytes.length; i++) crc = (crc >>> 8) ^ CRC32_TABLE[(crc ^ bytes[i]) & 255];
   return (~crc) >>> 0;
 }
 
 export function parseWath(buffer) {
-  const u8 = new Uint8Array(buffer);
-  const dv = new DataView(buffer);
+  const u8 = ArrayBuffer.isView(buffer)
+    ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+    : new Uint8Array(buffer);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
   if (u8.length < 24 || dv.getUint32(0, true) !== 0x48544157) throw new Error('Invalid .wath magic');
   if (dv.getUint16(4, true) !== 1) throw new Error('Unsupported .wath version');
   if (dv.getUint32(8, true) !== u8.length) throw new Error('Truncated .wath container');
@@ -35,7 +40,9 @@ export function parseWath(buffer) {
   const sections = {};
   let pos = 24;
   for (let i = 0; i < scnt; i++) {
+    if (pos + 8 > u8.length) throw new Error('Corrupt .wath section header');
     const tag = u8[pos], slen = dv.getUint32(pos + 4, true);
+    if (slen > u8.length - (pos + 8)) throw new Error('.wath section out of bounds');
     sections[tag] = u8.slice(pos + 8, pos + 8 + slen);
     pos += 8 + slen;
   }
@@ -133,53 +140,112 @@ function compileGpuProgram(gl, rawSrc) {
   };
 }
 
-export async function loadWath(url) {
+export async function loadWath(urlOrBytes, opts = {}) {
   const tStart = performance.now();
-  const resp = await fetch(url, { cache: 'no-cache' });
-  if (!resp.ok) throw new Error(`Failed to fetch ${url} (HTTP ${resp.status})`);
-  const buf = await resp.arrayBuffer();
+  let buf;
+  if (typeof urlOrBytes === 'string') {
+    const resp = await fetch(urlOrBytes, { cache: 'no-cache', credentials: 'omit' });
+    if (!resp.ok) throw new Error(`Failed to fetch ${urlOrBytes} (HTTP ${resp.status})`);
+    buf = await resp.arrayBuffer();
+  } else if (urlOrBytes instanceof ArrayBuffer || ArrayBuffer.isView(urlOrBytes)) {
+    buf = urlOrBytes;
+  } else {
+    throw new TypeError('loadWath expected URL string or ArrayBuffer/TypedArray');
+  }
   const mod = parseWath(buf);
   const dec = new TextDecoder();
   const enc = new TextEncoder();
+  const onPrint = opts.onPrint || null;
+  const onErr = opts.onErr || ((s) => console.error(s));
   const BI = Array.from({ length: 65 }, (_, i) => BigInt(i));
 
   let mem = null;
   let memBuf = null;
   let memU8 = null;
   let memDv = null;
+  let instanceRef = null;
   let curArgs = [];
   let outChunks = [];
   let curStage = null; // { ctx2d, cv2d, gl, cvGl, glPrograms, lastBackend, lastW, lastH, timerExt, timerRing, ... }
   let curImageData = null;
   const t0 = BigInt(Math.floor(performance.now() * 1e6));
 
-  // Host state tables for WebAtherium browser platform syscalls (0x99..0xA6):
-  // DOM handles, non-blocking HTTP fetch requests, and live WebSocket connections.
+  // Host state tables for WebAtherium browser & engine syscalls (0x99..0xB4):
   const domNodes = new Map();
+  const domIds = new WeakMap();
   let nextDomId = 1;
   const fetchReqs = new Map();
   let nextFetchId = 1;
+  const MAX_FETCH_BYTES = 16 * 1024 * 1024;
   const wsConns = new Map();
   let nextWsId = 1;
-  const BLOCKED_TAGS = new Set(['script', 'iframe', 'object', 'embed', 'link', 'meta', 'base', 'style']);
+  const MAX_WS_BYTES = 4 * 1024 * 1024;
+  const fbs = new Map();
+  let nextFbId = 1;
+  const listeners = new Map();
+  let nextListenerId = 1;
+  const timers = new Map();
+  let nextTimerId = 1;
+  const assets = new Map();
+  let nextAssetId = 1;
+  const frameCb = { pc: 0, ud: 0n, rafId: 0, lastTs: 0 };
+  const inputState = {
+    keysDown: new Set(), keysPressed: new Set(),
+    mouseX: 0, mouseY: 0, mouseDx: 0, mouseDy: 0, buttons: 0, wheelX: 0, wheelY: 0, locked: 0,
+    touches: [], evQueue: [], installed: false, cleanups: []
+  };
+  const audioState = { ctx: null, master: null, buffers: new Map(), nextBufId: 1, voices: new Map(), nextVoiceId: 1, nextStreamT: 0 };
+  const glUser = { shaders: new Map(), progs: new Map(), bufs: new Map(), texs: new Map(), nextId: 1, vao: null };
+  const BLOCKED_TAGS = new Set([
+    'script', 'iframe', 'frame', 'frameset', 'object', 'embed', 'applet',
+    'link', 'meta', 'base', 'style', 'svg', 'math', 'template', 'noscript', 'portal'
+  ]);
+  const BLOCKED_ATTRS = new Set([
+    'srcdoc', 'style', 'xmlns', 'xlink:href', 'formaction', 'poster', 'background', 'ping', 'srcset'
+  ]);
+  const cleanCtrl = (s) => String(s).replace(/[\x00-\x1F\x7F]/g, '');
 
-  function readAthStr(ptrRaw) {
-    const p = Number(ptrRaw) >>> 0;
-    if (p < 2 || p > memU8.byteLength) return '';
+  function syncMemViews() {
+    if (memBuf !== mem.buffer) {
+      memBuf = mem.buffer;
+      memU8 = new Uint8Array(memBuf);
+      memDv = new DataView(memBuf);
+    }
+  }
+  function safeRange(ptrRaw, lenRaw = 0n) {
+    syncMemViews();
+    const pB = (typeof ptrRaw === 'bigint') ? ptrRaw : BigInt(Math.trunc(Number(ptrRaw)));
+    const lB = (typeof lenRaw === 'bigint') ? lenRaw : BigInt(Math.trunc(Number(lenRaw)));
+    if (pB < 0n || lB < 0n || pB + lB > BigInt(memU8.byteLength)) {
+      throw new RangeError('WATH memory access out of bounds');
+    }
+    return [Number(pB), Number(lB)];
+  }
+  function readAthStrStrict(ptrRaw) {
+    const [p] = safeRange(ptrRaw, 0n);
+    if (p < 2) throw new RangeError('WATH bad string ptr');
     let len = memDv.getUint16(p - 2, true);
-    if (len === 0xFFFF && p >= 6) len = memDv.getUint32(p - 6, true);
-    const end = Math.min(memU8.byteLength, p + len);
-    return dec.decode(memU8.subarray(p, end));
+    if (len === 0xFFFF) {
+      if (p < 6) throw new RangeError('WATH bad extended string ptr');
+      len = memDv.getUint32(p - 6, true);
+    }
+    safeRange(p, len);
+    return [p, len];
+  }
+  function readAthStr(ptrRaw) {
+    const pB = (typeof ptrRaw === 'bigint') ? ptrRaw : BigInt(Math.trunc(Number(ptrRaw)));
+    if (pB === 0n) return '';
+    const [p, len] = readAthStrStrict(pB);
+    return dec.decode(memU8.subarray(p, p + len));
   }
   function writeBytesBuf(bytes, dstRaw, capRaw) {
-    const dst = Number(dstRaw) >>> 0;
-    const cap = Number(capRaw) | 0;
-    if (cap <= 0 || dst >= memU8.byteLength) return 0n;
-    const avail = Math.min(cap, memU8.byteLength - dst);
+    const capN = Number(capRaw);
+    if (!Number.isFinite(capN) || capN <= 0) return 0n;
+    const [dst, avail] = safeRange(dstRaw, BigInt(Math.floor(capN)));
     const n = Math.min(bytes.length, avail);
     memU8.set(bytes.subarray(0, n), dst);
     if (n < avail) memU8[dst + n] = 0;
-    return BigInt(n);
+    return n < 65 ? BI[n] : BigInt(n);
   }
   function writeUtf8Buf(str, dstRaw, capRaw) {
     return writeBytesBuf(enc.encode(String(str)), dstRaw, capRaw);
@@ -198,30 +264,97 @@ export async function loadWath(url) {
       return u.protocol === 'ws:' || u.protocol === 'wss:';
     } catch (_) { return false; }
   }
+  function installEngineInput() {
+    if (inputState.installed || typeof window === 'undefined') return;
+    inputState.installed = true;
+    const kd = (e) => {
+      const k = e.keyCode | 0;
+      if (!inputState.keysDown.has(k)) inputState.keysPressed.add(k);
+      inputState.keysDown.add(k);
+    };
+    const ku = (e) => { inputState.keysDown.delete(e.keyCode | 0); };
+    const bl = () => { inputState.keysDown.clear(); inputState.keysPressed.clear(); inputState.buttons = 0; };
+    const mm = (e) => {
+      inputState.mouseX = Math.round(e.clientX || 0);
+      inputState.mouseY = Math.round(e.clientY || 0);
+      inputState.mouseDx += Math.round(e.movementX || 0);
+      inputState.mouseDy += Math.round(e.movementY || 0);
+      inputState.buttons = e.buttons | 0;
+    };
+    const md = (e) => { inputState.buttons = e.buttons | 0; };
+    const mu = (e) => { inputState.buttons = e.buttons | 0; };
+    const wh = (e) => { inputState.wheelX += Math.round(e.deltaX || 0); inputState.wheelY += Math.round(e.deltaY || 0); };
+    const pl = () => { inputState.locked = (typeof document !== 'undefined' && document.pointerLockElement) ? 1 : 0; };
+    window.addEventListener('keydown', kd);
+    window.addEventListener('keyup', ku);
+    window.addEventListener('blur', bl);
+    window.addEventListener('mousemove', mm);
+    window.addEventListener('mousedown', md);
+    window.addEventListener('mouseup', mu);
+    window.addEventListener('wheel', wh, { passive: true });
+    if (typeof document !== 'undefined') document.addEventListener('pointerlockchange', pl);
+    inputState.cleanups.push(() => {
+      window.removeEventListener('keydown', kd);
+      window.removeEventListener('keyup', ku);
+      window.removeEventListener('blur', bl);
+      window.removeEventListener('mousemove', mm);
+      window.removeEventListener('mousedown', md);
+      window.removeEventListener('mouseup', mu);
+      window.removeEventListener('wheel', wh);
+      if (typeof document !== 'undefined') document.removeEventListener('pointerlockchange', pl);
+    });
+  }
+  function cleanupHost() {
+    if (frameCb.rafId) {
+      try { if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frameCb.rafId); else clearTimeout(frameCb.rafId); } catch (_) {}
+      frameCb.rafId = 0;
+    }
+    frameCb.pc = 0;
+    for (const [, t] of timers) {
+      if (t.repeat) clearInterval(t.id); else clearTimeout(t.id);
+    }
+    timers.clear();
+    for (const [, l] of listeners) {
+      try { l.el.removeEventListener(l.ev, l.fn); } catch (_) {}
+    }
+    listeners.clear();
+    for (const [, rec] of fetchReqs) {
+      try { if (rec.abortCtrl) rec.abortCtrl.abort(); } catch (_) {}
+    }
+    fetchReqs.clear();
+    for (const [, rec] of assets) {
+      try { if (rec.abortCtrl) rec.abortCtrl.abort(); } catch (_) {}
+    }
+    assets.clear();
+    for (const [, entry] of wsConns) {
+      try { entry.ws.close(1000); } catch (_) {}
+    }
+    wsConns.clear();
+    domNodes.clear();
+    fbs.clear();
+    for (const fn of inputState.cleanups) { try { fn(); } catch (_) {} }
+    inputState.cleanups.length = 0;
+    inputState.installed = false;
+    if (audioState.ctx) { try { audioState.ctx.close(); } catch (_) {} audioState.ctx = null; }
+  }
 
   const numDigits = new Uint8Array(24);
-  function syncMemViews() {
-    if (memBuf !== mem.buffer) {
-      memBuf = mem.buffer;
-      memU8 = new Uint8Array(memBuf);
-      memDv = new DataView(memBuf);
-    }
-  }
 
   const env = {
     wath: {
       print_str: (ptr, len) => {
-        syncMemViews();
-        outChunks.push(dec.decode(memU8.subarray(ptr >>> 0, (ptr >>> 0) + (len >>> 0))));
+        const [p, l] = safeRange(ptr >>> 0, len >>> 0);
+        const s = dec.decode(memU8.subarray(p, p + l));
+        if (onPrint) onPrint(s); else outChunks.push(s);
       },
-      print_int: (v) => { outChunks.push(v.toString()); },
-      print_float: (v) => { outChunks.push(String(v)); },
-      print_char: (c) => { outChunks.push(String.fromCharCode(c & 0xFF)); },
-      newline: () => { outChunks.push('\n'); },
+      print_int: (v) => { const s = v.toString(); if (onPrint) onPrint(s); else outChunks.push(s); },
+      print_float: (v) => { const s = String(v); if (onPrint) onPrint(s); else outChunks.push(s); },
+      print_char: (c) => { const s = String.fromCharCode(c & 0xFF); if (onPrint) onPrint(s); else outChunks.push(s); },
+      newline: () => { if (onPrint) onPrint('\n'); else outChunks.push('\n'); },
       time_ns: () => BigInt(Math.floor(performance.now() * 1e6)) - t0,
       sin: Math.sin,
       cos: Math.cos,
-      sys: (id, r0, r1, r2, r3) => {
+      sys: (id, r0 = 0n, r1 = 0n, r2 = 0n, r3 = 0n, r4 = 0n, r5 = 0n) => {
         syncMemViews();
         const u8 = memU8;
         const dv = memDv;
@@ -229,8 +362,9 @@ export async function loadWath(url) {
         if (id === 0x2D) return curArgs.length < 65 ? BI[curArgs.length] : BigInt(curArgs.length);
         // SYS_ARG_GET (0x2E) — zero-allocation integer & ASCII fast path for per-frame calls
         if (id === 0x2E) {
-          const idx = Number(r0), dst = Number(r1) >>> 0, cap = Number(r2) >>> 0;
-          if (idx < 0 || idx >= curArgs.length || cap === 0) return 0n;
+          const idx = Number(r0), capN = Number(r2);
+          if (idx < 0 || idx >= curArgs.length || !Number.isFinite(capN) || capN <= 0) return 0n;
+          const [dst, cap] = safeRange(r1, BigInt(Math.floor(capN)));
           const v = curArgs[idx];
           if (typeof v === 'number') {
             let x = Math.trunc(v), pos = 0;
@@ -322,8 +456,10 @@ export async function loadWath(url) {
           if (entry.lastW !== w) { if (entry.uW) gl.uniform1i(entry.uW, w); entry.lastW = w; }
           if (entry.lastH !== h) { if (entry.uH) gl.uniform1i(entry.uH, h); entry.lastH = h; }
           if (id === 0x98) {
+            if (r3 < 0n) return -1n;
             const ioPtr = Number(r3) >>> 0;
-            if (entry.uIo && ioPtr + 1024 <= memBuf.byteLength) {
+            if (ioPtr + 1024 > memBuf.byteLength || (ioPtr & 3) !== 0) return -1n;
+            if (entry.uIo) {
               if (!curStage.ioView || curStage.ioBuf !== memBuf || curStage.ioPtr !== ioPtr) {
                 curStage.ioBuf = memBuf;
                 curStage.ioPtr = ioPtr;
@@ -349,28 +485,28 @@ export async function loadWath(url) {
           curStage.lastH = h;
           return 0n;
         }
-        // SYS_GPU_SET_BUF (0xA8): Generic RGBA32F GPU buffer texture upload (TEXTURE0 -> u_gbuf)
+        // SYS_GPU_SET_BUF (0xA8): Generic RGBA32UI GPU buffer texture upload (TEXTURE0 -> u_gbuf)
         //   R0=ptr, R1=n_vec4 | (dst_row << 32) | (flags << 48) (width=1024 texels)
         //   flags=0: rotate triple-buffered texture ring & upload at dst_row (backwards-compatible default)
         //   flags=1: upload dirty slice at dst_row into the CURRENT active ring slot
         //   flags=2: broadcast static slice at dst_row into ALL 3 ring slots (one-time scene load!)
         if (id === 0xA8) {
           if (!curStage || !curStage.gl || curStage.contextLost) return -1n;
-          const ptr = Number(r0) >>> 0;
           const nVec4 = Number(r1 & 0xFFFFFFFFn) | 0;
           const dstRow = Number((r1 >> 32n) & 0xFFFFn) | 0;
           const bufFlags = Number((r1 >> 48n) & 0xFFFFn) | 0;
           if (nVec4 <= 0) return 0n;
-          if (ptr + nVec4 * 16 > memBuf.byteLength) return -1n;
+          const [ptr] = safeRange(r0, BigInt(nVec4) * 16n);
+          if ((ptr & 3) !== 0) return -1n;
           const gl = curStage.gl;
           const rows = (nVec4 + 1023) >> 10;
           const needRows = dstRow + rows;
-          if (!curStage.memF32 || curStage.memF32Buf !== memBuf) {
-            curStage.memF32Buf = memBuf;
-            curStage.memF32 = new Float32Array(memBuf);
+          if (!curStage.memU32 || curStage.memU32Buf !== memBuf) {
+            curStage.memU32Buf = memBuf;
+            curStage.memU32 = new Uint32Array(memBuf);
           }
-          const srcF32 = curStage.memF32;
-          const baseF = ptr >>> 2;
+          const srcU32 = curStage.memU32;
+          const baseU = ptr >>> 2;
           const fullRows = nVec4 >> 10;
           const rem = nVec4 & 1023;
           const ensureSlot = (s) => {
@@ -384,7 +520,7 @@ export async function loadWath(url) {
               gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
               gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
               const allocRows = Math.max(needRows, 40);
-              gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, 1024, allocRows);
+              gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32UI, 1024, allocRows);
               curStage.gbufRing[s] = tex;
               curStage.gbufRows[s] = allocRows;
             } else {
@@ -393,10 +529,10 @@ export async function loadWath(url) {
           };
           const uploadSub = () => {
             if (fullRows > 0) {
-              gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, dstRow, 1024, fullRows, gl.RGBA, gl.FLOAT, srcF32, baseF);
+              gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, dstRow, 1024, fullRows, gl.RGBA_INTEGER, gl.UNSIGNED_INT, srcU32, baseU);
             }
             if (rem > 0) {
-              gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, dstRow + fullRows, rem, 1, gl.RGBA, gl.FLOAT, srcF32, baseF + fullRows * 4096);
+              gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, dstRow + fullRows, rem, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, srcU32, baseU + fullRows * 4096);
             }
           };
           gl.activeTexture(gl.TEXTURE0);
@@ -542,7 +678,6 @@ export async function loadWath(url) {
           let h = Number((r1 >> 16n) & 0xFFFFn) | 0;
           const flags = Number((r1 >> 32n) & 0xFFFFn) | 0;
           const ioPtr = Number(r2) >>> 0;
-          const tilesPtr = Number(r3 & 0xFFFFFFFFn) >>> 0;
           const count = Number((r3 >> 32n) & 0xFFFFFFFFn) | 0;
           if (w <= 0 || h <= 0) return -1n;
           if (count <= 0) return 0n;
@@ -552,7 +687,8 @@ export async function loadWath(url) {
             h = Math.max(16, (Math.floor(h * sc) & ~1));
           }
           const tileBytes = count * 24;
-          if (tilesPtr + tileBytes > memBuf.byteLength) return -1n;
+          const [tilesPtr] = safeRange(r3 & 0xFFFFFFFFn, BigInt(tileBytes));
+          if (ioPtr + 1024 > memBuf.byteLength || (ioPtr & 3) !== 0) return -1n;
           const fragSrc = mod.gpuShaders.get(fnPc);
           if (!fragSrc) return -1n;
           const gl = curStage.gl;
@@ -699,17 +835,22 @@ export async function loadWath(url) {
         if (id === 0x9C) {
           if (typeof document === 'undefined') return -1n;
           try {
-            const el = document.querySelector(readAthStr(r0));
+            const scope = (curStage && curStage.rootEl && typeof curStage.rootEl.querySelector === 'function')
+              ? curStage.rootEl : document;
+            const el = scope.querySelector(readAthStr(r0));
             if (!el) return 0n;
+            const prev = domIds.get(el);
+            if (prev && domNodes.get(prev) === el) return BigInt(prev);
             const hid = nextDomId++;
             domNodes.set(hid, el);
+            domIds.set(el, hid);
             return BigInt(hid);
           } catch (_) { return -1n; }
         }
         if (id === 0x9D) {
           if (typeof document === 'undefined') return -1n;
           try {
-            const tag = readAthStr(r0).toLowerCase().trim();
+            const tag = cleanCtrl(readAthStr(r0)).toLowerCase().trim();
             if (!tag || !/^[a-z][a-z0-9-]*$/.test(tag) || BLOCKED_TAGS.has(tag)) return -1n;
             const el = document.createElement(tag);
             const ph = Number(r1) | 0;
@@ -719,6 +860,7 @@ export async function loadWath(url) {
             }
             const hid = nextDomId++;
             domNodes.set(hid, el);
+            domIds.set(el, hid);
             return BigInt(hid);
           } catch (_) { return -1n; }
         }
@@ -731,17 +873,25 @@ export async function loadWath(url) {
           try {
             if (op === 0) { el.textContent = val; }
             else if (op === 1) {
-              const lk = key.toLowerCase().trim();
-              if (!lk || lk.startsWith('on') || lk === 'srcdoc') return -1n;
-              if ((lk === 'href' || lk === 'src' || lk === 'action') && /^\s*(javascript|data|vbscript):/i.test(val)) return -1n;
-              el.setAttribute(key, val);
+              const lk = cleanCtrl(key).toLowerCase().trim();
+              if (!lk || lk.startsWith('on') || BLOCKED_ATTRS.has(lk)) return -1n;
+              const cv = cleanCtrl(val);
+              if (lk === 'href' || lk === 'src' || lk === 'action' || lk === 'data' || lk === 'cite') {
+                if (/^(javascript|data|vbscript|blob):/i.test(cv.replace(/\s+/g, ''))) return -1n;
+              }
+              el.setAttribute(lk, val);
             }
-            else if (op === 2) { el.style.setProperty(key, val); }
+            else if (op === 2) {
+              const ck = cleanCtrl(key).trim();
+              const cv = cleanCtrl(val);
+              if (!ck || /url\s*\(|expression\s*\(|-moz-binding|@import/i.test(cv)) return -1n;
+              el.style.setProperty(ck, cv);
+            }
             else if (op === 3) { if (val) el.classList.add(val); }
             else if (op === 4) { if (val) el.classList.remove(val); }
             else if (op === 5) { if (val) el.classList.toggle(val); }
             else if (op === 6) { el.value = val; }
-            else if (op === 7) { el.remove(); domNodes.delete(Number(r0) | 0); }
+            else if (op === 7) { el.remove(); domIds.delete(el); domNodes.delete(Number(r0) | 0); }
             else return -1n;
             return 0n;
           } catch (_) { return -1n; }
@@ -766,9 +916,11 @@ export async function loadWath(url) {
           const hdrsRaw = readAthStr(r3);
           if (!isSafeFetchUrl(url)) return -1n;
           const reqId = nextFetchId++;
-          const rec = { status: 0, bytes: null, done: false, err: false };
+          const abortCtrl = (typeof AbortController === 'function') ? new AbortController() : null;
+          const rec = { status: 0, bytes: null, done: false, err: false, abortCtrl };
           fetchReqs.set(reqId, rec);
-          const init = { method };
+          const init = { method, credentials: 'omit' };
+          if (abortCtrl) init.signal = abortCtrl.signal;
           if (hdrsRaw) {
             const h = {};
             for (const line of hdrsRaw.split(/\r?\n/)) {
@@ -780,7 +932,13 @@ export async function loadWath(url) {
           if (body && method !== 'GET' && method !== 'HEAD') init.body = body;
           fetch(url, init).then(async (resp) => {
             rec.status = resp.status || 200;
+            const cl = Number(resp.headers?.get?.('content-length') || 0);
+            if (cl > MAX_FETCH_BYTES) {
+              try { abortCtrl?.abort(); } catch (_) {}
+              rec.err = true; rec.done = true; return;
+            }
             const ab = await resp.arrayBuffer();
+            if (ab.byteLength > MAX_FETCH_BYTES) { rec.err = true; rec.done = true; return; }
             rec.bytes = new Uint8Array(ab);
             rec.done = true;
           }).catch(() => {
@@ -814,12 +972,17 @@ export async function loadWath(url) {
             const ws = proto ? new WebSocket(url, proto) : new WebSocket(url);
             ws.binaryType = 'arraybuffer';
             const wid = nextWsId++;
-            const entry = { ws, queue: [] };
+            const entry = { ws, queue: [], closed: false, err: false };
             ws.onmessage = (ev) => {
+              let payload = null;
+              if (typeof ev.data === 'string') payload = enc.encode(ev.data);
+              else if (ev.data instanceof ArrayBuffer) payload = new Uint8Array(ev.data);
+              if (!payload || payload.byteLength > MAX_WS_BYTES) return;
               if (entry.queue.length >= 64) entry.queue.shift();
-              if (typeof ev.data === 'string') entry.queue.push(enc.encode(ev.data));
-              else if (ev.data instanceof ArrayBuffer) entry.queue.push(new Uint8Array(ev.data));
+              entry.queue.push(payload);
             };
+            ws.onerror = () => { entry.err = true; };
+            ws.onclose = () => { entry.closed = true; };
             wsConns.set(wid, entry);
             return BigInt(wid);
           } catch (_) { return -1n; }
@@ -833,10 +996,11 @@ export async function loadWath(url) {
           const entry = wsConns.get(Number(r0) | 0);
           if (!entry || entry.ws.readyState !== 1) return -1n;
           try {
-            const binPtr = Number(r2) >>> 0;
             const binLen = Number(r3) | 0;
             if (binLen > 0) {
-              entry.ws.send(memU8.slice(binPtr, Math.min(memU8.byteLength, binPtr + binLen)));
+              const [bp, bl] = safeRange(r2, BigInt(binLen));
+              if (bl > MAX_WS_BYTES) return -1n;
+              entry.ws.send(u8.slice(bp, bp + bl));
             } else {
               entry.ws.send(readAthStr(r1));
             }
@@ -859,8 +1023,9 @@ export async function loadWath(url) {
         // SYS_FB_BLIT (0x7D): R0=fb_id, R1=rgba_ptr, R2=w, R3=h -> 0
         if (id === 0x7D) {
           if (!curStage || !curStage.ctx2d) return -1n;
-          const ptr = Number(r1) >>> 0, w = Number(r2) | 0, h = Number(r3) | 0;
-          if (w <= 0 || h <= 0) return -1n;
+          const w = Number(r2) | 0, h = Number(r3) | 0;
+          if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return -1n;
+          const [ptr, nbytes] = safeRange(r1, BigInt(w) * BigInt(h) * 4n);
           if (curStage.cvGl && curStage.cvGl.style.display !== 'none') curStage.cvGl.style.display = 'none';
           if (curStage.cv2d.style.display !== 'block') curStage.cv2d.style.display = 'block';
           if (curStage.cv2d.width !== w || curStage.cv2d.height !== h) {
@@ -870,41 +1035,574 @@ export async function loadWath(url) {
           if (!curImageData || curImageData.width !== w || curImageData.height !== h) {
             curImageData = curStage.ctx2d.createImageData(w, h);
           }
-          curImageData.data.set(u8.subarray(ptr, ptr + w * h * 4));
+          curImageData.data.set(u8.subarray(ptr, ptr + nbytes));
           curStage.ctx2d.putImageData(curImageData, 0, 0);
           curStage.lastBackend = 'cpu';
           curStage.lastW = w;
           curStage.lastH = h;
           return 0n;
         }
-        // Memory & string builtins
-        if (id === 0x1D) { u8.fill(Number(r2) & 0xFF, Number(r0), Number(r0) + Number(r1)); return 0n; }
-        if (id === 0x1E) { u8.copyWithin(Number(r0), Number(r1), Number(r1) + Number(r2)); return 0n; }
-        if (id === 0x1A) {
-          const a = Number(r0), n = Number(r1);
-          for (let i = 0; i < n; i++) dv.setBigInt64(a + i * 8, r2, true);
+        // --- Web Engine Input [0xAE] ---
+        if (id === 0xAE) {
+          installEngineInput();
+          const op = Number(r0) | 0;
+          if (op === 0) return inputState.keysDown.has(Number(r1) | 0) ? 1n : 0n;
+          if (op === 1) return inputState.keysPressed.has(Number(r1) | 0) ? 1n : 0n;
+          if (op === 2) {
+            const [p] = safeRange(r1, 32n);
+            dv.setInt32(p + 0, inputState.mouseX, true);
+            dv.setInt32(p + 4, inputState.mouseY, true);
+            dv.setInt32(p + 8, inputState.mouseDx, true);
+            dv.setInt32(p + 12, inputState.mouseDy, true);
+            dv.setInt32(p + 16, inputState.buttons, true);
+            dv.setInt32(p + 20, inputState.wheelX, true);
+            dv.setInt32(p + 24, inputState.wheelY, true);
+            dv.setInt32(p + 28, inputState.locked, true);
+            return 0n;
+          }
+          if (op === 3) {
+            const f = Number(r1) | 0;
+            if (f === 0) return BigInt(inputState.mouseX);
+            if (f === 1) return BigInt(inputState.mouseY);
+            if (f === 2) return BigInt(inputState.buttons);
+            if (f === 3) return BigInt(inputState.wheelY);
+            if (f === 4) return BigInt(inputState.mouseDx);
+            if (f === 5) return BigInt(inputState.mouseDy);
+            if (f === 6) return BigInt(inputState.locked);
+            return -1n;
+          }
+          if (op === 4) {
+            const on = Number(r1) !== 0;
+            try {
+              if (on && curStage && (curStage.cvGl || curStage.cv2d)) {
+                (curStage.cvGl || curStage.cv2d).requestPointerLock();
+              } else if (!on && typeof document !== 'undefined' && document.exitPointerLock) {
+                document.exitPointerLock();
+              }
+              return 0n;
+            } catch (_) { return -1n; }
+          }
+          if (op === 5) return BigInt(inputState.touches.length);
+          if (op === 6) {
+            const idx = Number(r1) | 0;
+            if (idx < 0 || idx >= inputState.touches.length) return -1n;
+            const [p] = safeRange(r2, 12n);
+            const t = inputState.touches[idx];
+            dv.setInt32(p, t.id | 0, true); dv.setInt32(p + 4, t.x | 0, true); dv.setInt32(p + 8, t.y | 0, true);
+            return 0n;
+          }
+          if (op === 7) {
+            if (typeof navigator === 'undefined' || !navigator.getGamepads) return 0n;
+            const pads = navigator.getGamepads();
+            const gp = pads && pads[Number(r1) | 0];
+            if (!gp || !gp.connected) return 0n;
+            const [p] = safeRange(r2, 32n);
+            for (let a = 0; a < 4; a++) dv.setInt32(p + a * 4, Math.round((gp.axes[a] || 0) * 1000), true);
+            let bmask = 0;
+            for (let b = 0; b < Math.min(30, gp.buttons.length); b++) if (gp.buttons[b]?.pressed) bmask |= (1 << b);
+            dv.setInt32(p + 16, bmask, true);
+            return 1n;
+          }
+          if (op === 8) { inputState.keysPressed.clear(); inputState.mouseDx = 0; inputState.mouseDy = 0; inputState.wheelX = 0; inputState.wheelY = 0; return 0n; }
+          return -1n;
+        }
+        // --- WebAudio Engine [0xAF] ---
+        if (id === 0xAF) {
+          const AC = (typeof AudioContext !== 'undefined') ? AudioContext : ((typeof webkitAudioContext !== 'undefined') ? webkitAudioContext : null);
+          const op = Number(r0) | 0;
+          if (op === 0) {
+            if (!AC) return -1n;
+            if (!audioState.ctx) {
+              const sr = Number(r1) | 0;
+              audioState.ctx = sr > 8000 ? new AC({ sampleRate: sr }) : new AC();
+              audioState.master = audioState.ctx.createGain();
+              audioState.master.connect(audioState.ctx.destination);
+            }
+            return BigInt(audioState.ctx.sampleRate | 0);
+          }
+          if (op === 1) {
+            if (!audioState.ctx) return -1n;
+            if (audioState.ctx.state === 'suspended') audioState.ctx.resume().catch(() => {});
+            return audioState.ctx.state === 'running' ? 1n : 0n;
+          }
+          if (op === 2) {
+            if (!audioState.ctx) return -1n;
+            const frames = Number(r1) | 0, sr = Math.max(8000, Number(r2) | 0), ch = Math.max(1, Math.min(2, Number(r4) | 0));
+            if (frames <= 0) return -1n;
+            const [p] = safeRange(r3, BigInt(frames) * BigInt(ch) * 4n);
+            const f32 = new Float32Array(memBuf, p, frames * ch);
+            const abuf = audioState.ctx.createBuffer(ch, frames, sr);
+            for (let c = 0; c < ch; c++) {
+              const cd = abuf.getChannelData(c);
+              for (let i = 0; i < frames; i++) cd[i] = f32[i * ch + c];
+            }
+            const bid = audioState.nextBufId++;
+            audioState.buffers.set(bid, abuf);
+            return BigInt(bid);
+          }
+          if (op === 3) {
+            if (!audioState.ctx) return -1n;
+            const abuf = audioState.buffers.get(Number(r1) | 0);
+            if (!abuf) return -1n;
+            const src = audioState.ctx.createBufferSource();
+            src.buffer = abuf;
+            src.loop = Number(r5) !== 0;
+            src.playbackRate.value = Math.max(0.05, Number(r4 || 1000n) / 1000);
+            const g = audioState.ctx.createGain();
+            g.gain.value = Math.max(0, Number(r2 || 1000n) / 1000);
+            src.connect(g);
+            g.connect(audioState.master || audioState.ctx.destination);
+            const vid = audioState.nextVoiceId++;
+            audioState.voices.set(vid, { src, gain: g });
+            src.onended = () => audioState.voices.delete(vid);
+            src.start();
+            return BigInt(vid);
+          }
+          if (op === 4) { const v = audioState.voices.get(Number(r1) | 0); if (v) { try { v.src.stop(); } catch (_) {} audioState.voices.delete(Number(r1) | 0); } return 0n; }
+          if (op === 5) {
+            const vid = Number(r1) | 0, val = Math.max(0, Number(r2) / 1000);
+            if (vid === 0 && audioState.master) audioState.master.gain.value = val;
+            else { const v = audioState.voices.get(vid); if (v) v.gain.gain.value = val; else return -1n; }
+            return 0n;
+          }
+          if (op === 6) { audioState.buffers.delete(Number(r1) | 0); return 0n; }
+          if (op === 7) {
+            if (!audioState.ctx) return -1n;
+            const osc = audioState.ctx.createOscillator(), g = audioState.ctx.createGain();
+            const waves = ['sine', 'square', 'sawtooth', 'triangle'];
+            osc.type = waves[Number(r3) & 3];
+            osc.frequency.value = Math.max(20, Number(r1) | 0);
+            g.gain.value = Math.max(0, Math.min(1, Number(r4 || 250n) / 1000));
+            osc.connect(g); g.connect(audioState.master || audioState.ctx.destination);
+            const tNow = audioState.ctx.currentTime, dur = Math.max(0.01, (Number(r2) | 0) / 1000);
+            osc.start(tNow); osc.stop(tNow + dur);
+            return 0n;
+          }
+          if (op === 8) {
+            if (!audioState.ctx) return -1n;
+            const frames = Number(r2) | 0, ch = Math.max(1, Math.min(2, Number(r3) | 0));
+            if (frames <= 0) return -1n;
+            const [p] = safeRange(r1, BigInt(frames) * BigInt(ch) * 4n);
+            const f32 = new Float32Array(memBuf, p, frames * ch);
+            const sr = audioState.ctx.sampleRate;
+            const abuf = audioState.ctx.createBuffer(ch, frames, sr);
+            for (let c = 0; c < ch; c++) {
+              const cd = abuf.getChannelData(c);
+              for (let i = 0; i < frames; i++) cd[i] = f32[i * ch + c];
+            }
+            const src = audioState.ctx.createBufferSource();
+            src.buffer = abuf; src.connect(audioState.master || audioState.ctx.destination);
+            const startAt = Math.max(audioState.ctx.currentTime, audioState.nextStreamT);
+            src.start(startAt);
+            audioState.nextStreamT = startAt + frames / sr;
+            return BigInt(frames);
+          }
+          return -1n;
+        }
+        // --- Canvas 2D Context Bridge [0xB0] ---
+        if (id === 0xB0) {
+          if (!curStage || !curStage.ctx2d) return -1n;
+          const ctx = curStage.ctx2d;
+          const op = Number(r0) | 0;
+          const rgbaCss = (colB) => {
+            const u = Number(BigInt(colB) & 0xFFFFFFFFn) >>> 0;
+            return `rgba(${u & 255},${(u >>> 8) & 255},${(u >>> 16) & 255},${((u >>> 24) & 255) / 255})`;
+          };
+          if (op === 0) {
+            const w = Number(r1) | 0, h = Number(r2) | 0;
+            if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return -1n;
+            if (curStage.cvGl) curStage.cvGl.style.display = 'none';
+            if (curStage.cv2d) { curStage.cv2d.style.display = 'block'; curStage.cv2d.width = w; curStage.cv2d.height = h; }
+            return 0n;
+          }
+          if (op === 1) { ctx.fillStyle = rgbaCss(r1); ctx.fillRect(0, 0, curStage.cv2d.width, curStage.cv2d.height); return 0n; }
+          if (op === 2) { ctx.fillStyle = rgbaCss(r5); ctx.fillRect(Number(r1), Number(r2), Number(r3), Number(r4)); return 0n; }
+          if (op === 3) { ctx.strokeStyle = rgbaCss(r5); ctx.lineWidth = Math.max(1, Number((BigInt(r5) >> 32n) & 255n)); ctx.strokeRect(Number(r1), Number(r2), Number(r3), Number(r4)); return 0n; }
+          if (op === 4) { ctx.fillStyle = rgbaCss(r4); ctx.beginPath(); ctx.arc(Number(r1), Number(r2), Math.max(0, Number(r3)), 0, Math.PI * 2); ctx.fill(); return 0n; }
+          if (op === 5) { ctx.strokeStyle = rgbaCss(r5); ctx.lineWidth = Math.max(1, Number((BigInt(r5) >> 32n) & 255n)); ctx.beginPath(); ctx.moveTo(Number(r1), Number(r2)); ctx.lineTo(Number(r3), Number(r4)); ctx.stroke(); return 0n; }
+          if (op === 6) {
+            const txt = readAthStr(r3), sz = Math.max(6, Number(r4) | 0);
+            ctx.fillStyle = rgbaCss(r5); ctx.font = `${sz}px monospace`; ctx.fillText(txt, Number(r1), Number(r2));
+            return 0n;
+          }
+          if (op === 7) {
+            const x = Number(r2) | 0, y = Number(r3) | 0, w = Number(r4) | 0, h = Number(r5) | 0;
+            if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return -1n;
+            const [p, nb] = safeRange(r1, BigInt(w) * BigInt(h) * 4n);
+            const img = ctx.createImageData(w, h);
+            img.data.set(u8.subarray(p, p + nb));
+            ctx.putImageData(img, x, y);
+            return 0n;
+          }
+          if (op === 9) {
+            const sub = Number(r1) | 0;
+            if (sub === 0) ctx.save();
+            else if (sub === 1) ctx.restore();
+            else if (sub === 2) ctx.translate(Number(r2), Number(r3));
+            else if (sub === 3) ctx.globalAlpha = Math.max(0, Math.min(1, Number(r2) / 1000));
+            return 0n;
+          }
+          return -1n;
+        }
+        // --- Generic WebGL2 API & Context-Loss Bridge [0xB1] ---
+        if (id === 0xB1) {
+          const op = Number(r0) | 0;
+          if (op === 11) {
+            if (!curStage || !curStage.gl) return -1n;
+            if (curStage.contextLost) return -2n;
+            return BigInt(curStage.ctxGen || 1);
+          }
+          if (!curStage || !curStage.gl || curStage.contextLost) return -1n;
+          const gl = curStage.gl;
+          if (op === 0) { gl.viewport(Number(r1) | 0, Number(r2) | 0, Number(r3) | 0, Number(r4) | 0); return 0n; }
+          if (op === 1) { gl.clearColor(Number(r1) / 1000, Number(r2) / 1000, Number(r3) / 1000, Number(r4) / 1000); return 0n; }
+          if (op === 2) {
+            const m = Number(r1) | 0;
+            let mask = 0;
+            if (m & 1) mask |= gl.COLOR_BUFFER_BIT;
+            if (m & 2) mask |= gl.DEPTH_BUFFER_BIT;
+            if (mask) gl.clear(mask);
+            return 0n;
+          }
+          if (op === 3) {
+            const st = Number(r1) === 0 ? gl.VERTEX_SHADER : gl.FRAGMENT_SHADER;
+            const lenN = Number(r3) | 0;
+            const src = lenN > 0 ? dec.decode(u8.subarray(...(() => { const [p, n] = safeRange(r2, BigInt(lenN)); return [p, p + n]; })())) : readAthStr(r2);
+            const sh = gl.createShader(st);
+            gl.shaderSource(sh, src); gl.compileShader(sh);
+            if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) { gl.deleteShader(sh); return -1n; }
+            const sid = glUser.nextId++; glUser.shaders.set(sid, sh); return BigInt(sid);
+          }
+          if (op === 4) {
+            const vs = glUser.shaders.get(Number(r1) | 0), fs = glUser.shaders.get(Number(r2) | 0);
+            if (!vs || !fs) return -1n;
+            const pr = gl.createProgram(); gl.attachShader(pr, vs); gl.attachShader(pr, fs); gl.linkProgram(pr);
+            if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) { gl.deleteProgram(pr); return -1n; }
+            const pid = glUser.nextId++; glUser.progs.set(pid, pr); return BigInt(pid);
+          }
+          if (op === 5) {
+            const pid = Number(r1) | 0;
+            const pr = pid === 0 ? null : glUser.progs.get(pid);
+            if (pid !== 0 && !pr) return -1n;
+            gl.useProgram(pr); curStage.curProg = pr; return 0n;
+          }
+          if (op === 6) {
+            const tgt = Number(r1) === 1 ? gl.ELEMENT_ARRAY_BUFFER : gl.ARRAY_BUFFER;
+            const blen = Number(r3) | 0;
+            const [p, n] = safeRange(r2, BigInt(Math.max(0, blen)));
+            const bufObj = gl.createBuffer();
+            gl.bindBuffer(tgt, bufObj);
+            gl.bufferData(tgt, u8.subarray(p, p + n), Number(r4) !== 0 ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW);
+            const bid = glUser.nextId++; glUser.bufs.set(bid, { tgt, obj: bufObj }); return BigInt(bid);
+          }
+          if (op === 7) {
+            const b = glUser.bufs.get(Number(r1) | 0);
+            if (!b) return -1n;
+            const [p, n] = safeRange(r3, BigInt(Math.max(0, Number(r4) | 0)));
+            gl.bindBuffer(b.tgt, b.obj); gl.bufferSubData(b.tgt, Number(r2) | 0, u8.subarray(p, p + n));
+            return 0n;
+          }
+          if (op === 8) {
+            const w = Number(r1) | 0, h = Number(r2) | 0, fmt = Number(r3) | 0;
+            if (w <= 0 || h <= 0) return -1n;
+            const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+            if (r4 !== 0n && Number(r5) > 0) {
+              const [p, n] = safeRange(r4, r5);
+              if (fmt === 2) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32UI, w, h, 0, gl.RGBA_INTEGER, gl.UNSIGNED_INT, new Uint32Array(memBuf, p, n >>> 2));
+              else if (fmt === 1) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, w, h, 0, gl.RGBA, gl.FLOAT, new Float32Array(memBuf, p, n >>> 2));
+              else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, u8.subarray(p, p + n));
+            } else {
+              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+            }
+            const tid = glUser.nextId++; glUser.texs.set(tid, tex); return BigInt(tid);
+          }
+          if (op === 9) {
+            const slot = Number(r1) & 15, tex = glUser.texs.get(Number(r2) | 0) || null;
+            gl.activeTexture(gl.TEXTURE0 + slot); gl.bindTexture(gl.TEXTURE_2D, tex); return 0n;
+          }
+          if (op === 10) {
+            const modes = [gl.TRIANGLES, gl.LINES, gl.POINTS];
+            const mode = modes[Number(r1) & 3] || gl.TRIANGLES, cnt = Number(r2) | 0, eb = Number(r3) | 0, ic = Number(r5) | 0;
+            if (!glUser.vao) glUser.vao = gl.createVertexArray();
+            gl.bindVertexArray(glUser.vao); curStage.curVao = glUser.vao;
+            if (eb > 0) {
+              const ebo = glUser.bufs.get(eb); if (!ebo) return -1n;
+              gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ebo.obj);
+              if (ic > 1) gl.drawElementsInstanced(mode, cnt, gl.UNSIGNED_INT, 0, ic);
+              else gl.drawElements(mode, cnt, gl.UNSIGNED_INT, 0);
+            } else {
+              if (ic > 1) gl.drawArraysInstanced(mode, 0, cnt, ic);
+              else gl.drawArrays(mode, 0, cnt);
+            }
+            return 0n;
+          }
+          if (op === 13) {
+            const k = Number(r1) | 0, rid = Number(r2) | 0;
+            if (k === 0) { const p = glUser.progs.get(rid); if (p) gl.deleteProgram(p); glUser.progs.delete(rid); }
+            else if (k === 1) { const b = glUser.bufs.get(rid); if (b) gl.deleteBuffer(b.obj); glUser.bufs.delete(rid); }
+            else if (k === 2) { const t = glUser.texs.get(rid); if (t) gl.deleteTexture(t); glUser.texs.delete(rid); }
+            else if (k === 3) { const s = glUser.shaders.get(rid); if (s) gl.deleteShader(s); glUser.shaders.delete(rid); }
+            return 0n;
+          }
+          return -1n;
+        }
+        // --- DOM Events, URL/History, Fetch Abort [0xB2] ---
+        if (id === 0xB2) {
+          const op = Number(r0) | 0;
+          if (op === 0) {
+            const el = domNodes.get(Number(r1) | 0);
+            const evName = cleanCtrl(readAthStr(r2)).trim();
+            const cbPc = Number(r3) | 0;
+            if (!el || !evName || !cbPc || !instanceRef || typeof instanceRef.exports.ath_call !== 'function') return -1n;
+            const fn = () => {
+              syncMemViews();
+              instanceRef.exports.ath_call(cbPc, BigInt(Number(r1) | 0), r4);
+            };
+            el.addEventListener(evName, fn);
+            const lid = nextListenerId++;
+            listeners.set(lid, { el, ev: evName, fn });
+            return BigInt(lid);
+          }
+          if (op === 1) {
+            const l = listeners.get(Number(r1) | 0);
+            if (!l) return -1n;
+            l.el.removeEventListener(l.ev, l.fn);
+            listeners.delete(Number(r1) | 0);
+            return 0n;
+          }
+          if (op === 2) {
+            const hid = Number(r1) | 0;
+            const el = domNodes.get(hid);
+            if (el) domIds.delete(el);
+            domNodes.delete(hid);
+            return 0n;
+          }
+          if (op === 3) {
+            if (typeof location === 'undefined') return -1n;
+            return writeUtf8Buf(location.href || '', r1, r2);
+          }
+          if (op === 4) {
+            if (typeof history === 'undefined') return -1n;
+            const url = cleanCtrl(readAthStr(r1));
+            if (!url || /^(javascript|data|vbscript):/i.test(url)) return -1n;
+            try {
+              if (Number(r2) !== 0) history.replaceState(null, '', url);
+              else history.pushState(null, '', url);
+              return 0n;
+            } catch (_) { return -1n; }
+          }
+          if (op === 5) {
+            const rid = Number(r1) | 0;
+            const rec = fetchReqs.get(rid);
+            if (!rec) return -1n;
+            try { if (rec.abortCtrl) rec.abortCtrl.abort(); } catch (_) {}
+            fetchReqs.delete(rid);
+            return 0n;
+          }
+          if (op === 6) {
+            if (inputState.evQueue.length === 0) return 0n;
+            const [p] = safeRange(r1, 20n);
+            const ev = inputState.evQueue.shift();
+            for (let k = 0; k < 5; k++) dv.setInt32(p + k * 4, ev[k] | 0, true);
+            return 1n;
+          }
+          return -1n;
+        }
+        // --- Frame Loop, Timers, Clipboard, Visibility [0xB3] ---
+        if (id === 0xB3) {
+          const op = Number(r0) | 0;
+          if (op === 0) {
+            const cbPc = Number(r1) | 0;
+            if (frameCb.rafId) {
+              try { if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frameCb.rafId); else clearTimeout(frameCb.rafId); } catch (_) {}
+              frameCb.rafId = 0;
+            }
+            if (cbPc === 0) { frameCb.pc = 0; return 0n; }
+            if (!instanceRef || typeof instanceRef.exports.ath_call !== 'function') return -1n;
+            frameCb.pc = cbPc;
+            frameCb.ud = r2;
+            frameCb.lastTs = performance.now();
+            const sched = (fn) => (typeof requestAnimationFrame === 'function') ? requestAnimationFrame(fn) : setTimeout(() => fn(performance.now()), 16);
+            const tick = (ts) => {
+              if (frameCb.pc !== cbPc) return;
+              const dtUs = Math.max(0, Math.round((ts - frameCb.lastTs) * 1000));
+              frameCb.lastTs = ts;
+              syncMemViews();
+              const cont = Number(instanceRef.exports.ath_call(frameCb.pc, BigInt(dtUs), frameCb.ud));
+              if (cont >= 0 && frameCb.pc === cbPc) frameCb.rafId = sched(tick);
+              else frameCb.rafId = 0;
+            };
+            frameCb.rafId = sched(tick);
+            return 1n;
+          }
+          if (op === 1) {
+            const ms = Math.max(0, Number(r1) | 0), repeat = Number(r2) !== 0, cbPc = Number(r3) | 0;
+            if (!cbPc || !instanceRef || typeof instanceRef.exports.ath_call !== 'function') return -1n;
+            const tid = nextTimerId++;
+            const fn = () => {
+              if (!timers.has(tid)) return;
+              if (!repeat) timers.delete(tid);
+              syncMemViews();
+              instanceRef.exports.ath_call(cbPc, BigInt(tid), r4);
+            };
+            const h = repeat ? setInterval(fn, ms) : setTimeout(fn, ms);
+            timers.set(tid, { id: h, repeat });
+            return BigInt(tid);
+          }
+          if (op === 2) {
+            const tid = Number(r1) | 0;
+            const t = timers.get(tid);
+            if (!t) return -1n;
+            if (t.repeat) clearInterval(t.id); else clearTimeout(t.id);
+            timers.delete(tid);
+            return 0n;
+          }
+          if (op === 3) {
+            if (typeof navigator === 'undefined' || !navigator.clipboard) return -1n;
+            navigator.clipboard.writeText(readAthStr(r1)).catch(() => {});
+            return 0n;
+          }
+          if (op === 4) {
+            if (typeof document === 'undefined') return -1n;
+            document.title = cleanCtrl(readAthStr(r1));
+            return 0n;
+          }
+          if (op === 5) return (typeof document !== 'undefined' && document.hidden) ? 0n : 1n;
+          return -1n;
+        }
+        // --- Async Binary Assets & Downloads [0xB4] ---
+        if (id === 0xB4) {
+          const op = Number(r0) | 0;
+          if (op === 0) {
+            if (typeof fetch !== 'function') return -1n;
+            const url = readAthStr(r1);
+            if (!isSafeFetchUrl(url)) return -1n;
+            const aid = nextAssetId++;
+            const abortCtrl = (typeof AbortController === 'function') ? new AbortController() : null;
+            const rec = { state: 0, bytes: null, abortCtrl };
+            assets.set(aid, rec);
+            fetch(url, { credentials: 'omit', signal: abortCtrl ? abortCtrl.signal : undefined }).then(async (resp) => {
+              if (!resp.ok) { rec.state = -1; return; }
+              const ab = await resp.arrayBuffer();
+              if (ab.byteLength > MAX_FETCH_BYTES) { rec.state = -1; return; }
+              rec.bytes = new Uint8Array(ab);
+              rec.state = 1;
+            }).catch(() => { rec.state = -1; });
+            return BigInt(aid);
+          }
+          if (op === 1) { const r = assets.get(Number(r1) | 0); return r ? BigInt(r.state) : -1n; }
+          if (op === 2) { const r = assets.get(Number(r1) | 0); return (r && r.state === 1 && r.bytes) ? BigInt(r.bytes.length) : -1n; }
+          if (op === 3) {
+            const r = assets.get(Number(r1) | 0);
+            if (!r || r.state !== 1 || !r.bytes) return -1n;
+            const off = Math.max(0, Number(r2) | 0);
+            if (off >= r.bytes.length) return 0n;
+            return writeBytesBuf(r.bytes.subarray(off), r3, r4);
+          }
+          if (op === 4) {
+            const aid = Number(r1) | 0, r = assets.get(aid);
+            if (r && r.abortCtrl) { try { r.abortCtrl.abort(); } catch (_) {} }
+            assets.delete(aid);
+            return 0n;
+          }
+          if (op === 5) {
+            if (typeof document === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') return -1n;
+            const fname = cleanCtrl(readAthStr(r1)).replace(/[\/\\]/g, '_') || 'download.bin';
+            const mime = cleanCtrl(readAthStr(r2)) || 'application/octet-stream';
+            const [p, n] = safeRange(r3, r4);
+            const blob = new Blob([u8.slice(p, p + n)], { type: mime });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url; a.download = fname; a.style.display = 'none';
+            document.body.appendChild(a); a.click(); a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            return 0n;
+          }
+          return -1n;
+        }
+        // --- OS-Parity Syscalls (software FB 0x10..0x16/0x1C/0x39, stderr/time/random/cpus/panic/clock) ---
+        if (id === 0x10) {
+          const w = Number(r0) | 0, h = Number(r1) | 0;
+          if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return 0n;
+          const fid = nextFbId++;
+          fbs.set(fid, { w, h, px: new Uint32Array(w * h) });
+          return BigInt(fid);
+        }
+        if (id === 0x11) { const fb = fbs.get(Number(r0) | 0); if (!fb) return -1n; fb.px.fill(Number(r1 & 0xFFFFFFFFn) >>> 0); return 0n; }
+        if (id === 0x12) {
+          const fb = fbs.get(Number(r0) | 0), x = Number(r1) | 0, y = Number(r2) | 0;
+          if (fb && x >= 0 && y >= 0 && x < fb.w && y < fb.h) fb.px[y * fb.w + x] = Number(r3 & 0xFFFFFFFFn) >>> 0;
           return 0n;
         }
-        if (id === 0x1B) { u8.copyWithin(Number(r0), Number(r1), Number(r1) + Number(r2) * 8); return 0n; }
+        if (id === 0x13) {
+          const fb = fbs.get(Number(r0) | 0); if (!fb) return -1n;
+          let x0 = Number(r1) | 0, y0 = Number(r2) | 0; const x1 = Number(r3) | 0, y1 = Number(r4) | 0, col = Number(r5 & 0xFFFFFFFFn) >>> 0;
+          const dx = Math.abs(x1 - x0), sx = x0 < x1 ? 1 : -1, dy = -Math.abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+          let err = dx + dy;
+          for (;;) {
+            if (x0 >= 0 && y0 >= 0 && x0 < fb.w && y0 < fb.h) fb.px[y0 * fb.w + x0] = col;
+            if (x0 === x1 && y0 === y1) break;
+            const e2 = 2 * err; if (e2 >= dy) { err += dy; x0 += sx; } if (e2 <= dx) { err += dx; y0 += sy; }
+          }
+          return 0n;
+        }
+        if (id === 0x14) return fbs.has(Number(r0) | 0) ? 0n : -1n;
+        if (id === 0x15) { const fb = fbs.get(Number(r0) | 0); return fb ? BigInt(fb.w) : -1n; }
+        if (id === 0x16) { const fb = fbs.get(Number(r0) | 0); return fb ? BigInt(fb.h) : -1n; }
+        if (id === 0x1C) {
+          const fb = fbs.get(Number(r0) | 0); if (!fb) return -1n;
+          const x0 = Math.max(0, Number(r1) | 0), y0 = Math.max(0, Number(r2) | 0);
+          const x1 = Math.min(fb.w, (Number(r1) | 0) + (Number(r3) | 0)), y1 = Math.min(fb.h, (Number(r2) | 0) + (Number(r4) | 0));
+          const col = Number(r5 & 0xFFFFFFFFn) >>> 0;
+          for (let yy = y0; yy < y1; yy++) fb.px.fill(col, yy * fb.w + x0, yy * fb.w + x1);
+          return 0n;
+        }
+        if (id === 0x39) { fbs.delete(Number(r0) | 0); return 0n; }
+        if (id === 0x35) { const [a, n] = safeRange(r0, r1); onErr(dec.decode(u8.subarray(a, a + n))); return 0n; }
+        if (id === 0x37) return BigInt(Date.now()) * 1000000n;
+        if (id === 0x38) {
+          const [a, n] = safeRange(r0, r1);
+          if (n > 0 && globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
+            for (let off = 0; off < n; off += 65536) globalThis.crypto.getRandomValues(u8.subarray(a + off, a + Math.min(n, off + 65536)));
+            return BigInt(n);
+          }
+          return -1n;
+        }
+        if (id === 0x4D) return BigInt((typeof navigator !== 'undefined' && navigator.hardwareConcurrency) ? navigator.hardwareConcurrency : 1);
+        if (id === 0x75) { const [a, l] = readAthStrStrict(r0); throw new Error('WATH panic: ' + dec.decode(u8.subarray(a, a + l))); }
+        if (id === 0x87) return (Number(r0) === 0) ? BigInt(Date.now()) * 1000000n : BigInt(Math.floor(performance.now() * 1e6));
+        // Memory & string builtins (strict safeRange + 0xFFFF extended strings)
+        if (id === 0x1D) { const [a, n] = safeRange(r0, r1); u8.fill(Number(r2) & 0xFF, a, a + n); return 0n; }
+        if (id === 0x1E) { const [d, n] = safeRange(r0, r2); const [s] = safeRange(r1, r2); u8.copyWithin(d, s, s + n); return 0n; }
+        if (id === 0x1A) {
+          const [a] = safeRange(r0, r1 * 8n); const cnt = Number(r1);
+          for (let i = 0; i < cnt; i++) dv.setBigInt64(a + i * 8, r2, true);
+          return 0n;
+        }
+        if (id === 0x1B) { const [d] = safeRange(r0, r2 * 8n); const [s, n] = safeRange(r1, r2 * 8n); u8.copyWithin(d, s, s + n); return 0n; }
         if (id === 0x18) {
-          const a = Number(r0), b = Number(r1), la = dv.getUint16(a - 2, true), lb = dv.getUint16(b - 2, true);
+          const [a, la] = readAthStrStrict(r0); const [b, lb] = readAthStrStrict(r1);
           const n = Math.min(la, lb);
           for (let i = 0; i < n; i++) if (u8[a + i] !== u8[b + i]) return u8[a + i] < u8[b + i] ? -1n : 1n;
           return la === lb ? 0n : (la < lb ? -1n : 1n);
         }
         if (id === 0x19) {
-          const d = Number(r0), s = Number(r1), l = dv.getUint16(s - 2, true);
-          dv.setUint16(d - 2, l, true); u8.copyWithin(d, s, s + l); return r0;
+          const [s, l] = readAthStrStrict(r1); const [d] = safeRange(r0, BigInt(l));
+          if (l < 0xFFFF) { if (d < 2) throw new RangeError('WATH bad str dst'); dv.setUint16(d - 2, l, true); }
+          else { if (d < 6) throw new RangeError('WATH bad ext str dst'); dv.setUint16(d - 2, 0xFFFF, true); dv.setUint32(d - 6, l, true); }
+          u8.copyWithin(d, s, s + l); return r0;
         }
-        if (id === 0x2B) { outChunks.push(dec.decode(u8.subarray(Number(r0), Number(r0) + Number(r1)))); return 0n; }
+        if (id === 0x2B) { const [a, n] = safeRange(r0, r1); const s = dec.decode(u8.subarray(a, a + n)); if (onPrint) onPrint(s); else outChunks.push(s); return 0n; }
         if (id === 0x2C) return 0n;
         if (id === 0x30) {
-          const a = Number(r0), b = Number(r1), n = Number(r2);
+          const [a, n] = safeRange(r0, r2); const [b] = safeRange(r1, r2);
           for (let i = 0; i < n; i++) if (u8[a + i] !== u8[b + i]) return u8[a + i] < u8[b + i] ? -1n : 1n;
           return 0n;
         }
         if (id === 0x31) {
-          const a = Number(r0), c = Number(r1) & 0xFF, n = Number(r2);
+          const [a, n] = safeRange(r0, r2); const c = Number(r1) & 0xFF;
           for (let i = 0; i < n; i++) if (u8[a + i] === c) return BigInt(i);
           return -1n;
         }
@@ -914,11 +1612,14 @@ export async function loadWath(url) {
   };
 
   const { instance } = await WebAssembly.instantiate(mod.wasm, env);
+  instanceRef = instance;
   mem = instance.exports.memory;
+  syncMemViews();
   mod.meta.boot_ms = Math.max(1, Math.round(performance.now() - tStart));
 
   return {
     meta: mod.meta,
+    instance,
     invoke(args = [], stage = null) {
       curArgs = args.map(String);
       outChunks = [];
@@ -930,7 +1631,13 @@ export async function loadWath(url) {
       curArgs = args;
       curStage = stage;
       instance.exports.main();
-    }
+    },
+    call(pc, a0 = 0n, a1 = 0n, stage = null) {
+      if (typeof instance.exports.ath_call !== 'function') return -1n;
+      curStage = stage;
+      return instance.exports.ath_call(pc | 0, BigInt(a0), BigInt(a1));
+    },
+    cleanup: cleanupHost,
   };
 }
 
@@ -1189,8 +1896,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const stage = {
       ctx2d, cv2d, gl, cvGl, vao, tileVaos, tileVbos, tileSlot: 0, tileCap, tileOff: 0, tileLastOff: [0, 0, 0],
       retainedVao, retainedVbo, retainedCap, retainedReady: false, retainedCount: 0, retainedPtr: -1,
-      curVao: vao, curArrayBuf: null, ioGen: 0, maxDim, contextLost: false,
-      curTarget: 0, gbufRing: [null, null, null], gbufRows: [0, 0, 0], gbufIdx: 2, memF32Buf: null, memF32: null,
+      curVao: vao, curArrayBuf: null, ioGen: 0, maxDim, contextLost: false, ctxGen: 1, rootEl: root,
+      curTarget: 0, gbufRing: [null, null, null], gbufRows: [0, 0, 0], gbufIdx: 2, memU32Buf: null, memU32: null,
       visFbo: null, visTex: null, visDrb: null, visW: 0, visH: 0, zeroU4: new Uint32Array(4),
       sunFbo: null, smapTex: null, sunW: 0, sunH: 0,
       timerExt, timerPool: [], timerRing: [{ q: null, frame: 0 }, { q: null, frame: 0 }], timerHead: 0, timerTail: 0, timerCount: 0, timerScheduled: false, frameSeq: 0,
@@ -1361,6 +2068,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       onCtxLost = (e) => {
         e.preventDefault();
         stage.contextLost = true;
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
         for (let i = 0; i < stage.timerRing.length; i++) stage.timerRing[i].q = null;
         stage.timerHead = 0;
         stage.timerTail = 0;
@@ -1406,6 +2114,15 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         stage.tileOff = 0;
         stage.glPrograms.clear();
         stage.curProg = null;
+        stage.lastW = -1;
+        stage.lastH = -1;
+        stage.ioGen = 0;
+        stage.ioPtr = -1;
+        stage.ioBuf = null;
+        stage.memU32 = null;
+        stage.memU32Buf = null;
+        stage.ctxGen = (stage.ctxGen || 1) + 1;
+        try { stage.timerExt = stage.gl.getExtension('EXT_disjoint_timer_query_webgl2'); } catch (_) { stage.timerExt = null; }
         stage.contextLost = false;
         resetFpsWindow();
         scheduleNext();
@@ -1925,7 +2642,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
   }
 
   // Event delegation — all state transitions call back into site.wath
-  root.addEventListener('click', (ev) => {
+  const onRootClick = (ev) => {
     const nav = ev.target.closest('[data-wath-nav]');
     if (nav) {
       ev.preventDefault();
@@ -2054,9 +2771,10 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       }
       return;
     }
-  });
+  };
+  root.addEventListener('click', onRootClick);
 
-  root.addEventListener('input', (ev) => {
+  const onRootInput = (ev) => {
     if (ev.target && ev.target.id === 'wath-search') {
       state.query = ev.target.value;
       const box = document.getElementById('wath-cat-results');
@@ -2069,13 +2787,24 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       state.hashInput = ev.target.value;
       updateHashBox();
     }
-  });
+  };
+  root.addEventListener('input', onRootInput);
 
-  window.addEventListener('hashchange', () => {
+  const onHashChange = () => {
     const r = hashRoute();
     if (r !== state.route) { state.route = r; render(false); }
-  });
+  };
+  window.addEventListener('hashchange', onHashChange);
+
+  const unmount = () => {
+    stopAnim();
+    root.removeEventListener('click', onRootClick);
+    root.removeEventListener('input', onRootInput);
+    window.removeEventListener('hashchange', onHashChange);
+    app.cleanup();
+    root.textContent = '';
+  };
 
   render(false);
-  return app;
+  return Object.assign(app, { unmount });
 }
