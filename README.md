@@ -15,3 +15,7 @@ Official website for the **Atherium** programming language (`v0.27.0`), **Atheri
 ```bash
 ./build.sh
 ```
+
+## Check the 1080p renderer
+
+Serve this directory with `python3 -m http.server 8000` and open [the frame regression](http://localhost:8000/tests/renderer.html) in a WebGL2 browser. It compares two 15-part GPU frames against the CPU renderer and reports the mean RGB error.

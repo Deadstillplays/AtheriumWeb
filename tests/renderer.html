@@ -1,0 +1,64 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ATHRE WebGL2 frame regression</title>
+<pre id="result">Running</pre>
+<div id="wath-root"></div>
+<script type="module">
+import {mountWathApp} from '../wath_runtime.js';
+
+// Run one animation callback synchronously so we can read the WebGL back buffer
+// before the compositor discards it. The playground initializes its normal stage.
+let nextFrame;
+window.requestAnimationFrame = callback => { nextFrame = callback; return 1; };
+const result = document.getElementById('result');
+let app;
+try {
+  app = await mountWathApp('../site.wath', 'wath-root', 'wath');
+  document.querySelector('[data-wath-res="2"]').click();
+  document.querySelector('[data-wath-parts="15"]').click();
+  const invoke = app.invokeFrame.bind(app);
+  let stage;
+  app.invokeFrame = (args, active) => { stage = active; };
+  nextFrame(16);
+  app.invokeFrame = invoke;
+  if (!stage?.gl) throw Error('WebGL2 required');
+
+  const means = [];
+  for (const tick of [1000, 64000]) {
+    const cfg = (15 << 16) | (1 << 12) | (2 << 4);
+    stage.tileOff = 0;
+    invoke(['f', cfg | 128, tick], stage);
+    if (stage.cvGl.style.display !== 'block' || stage.cvGl.width !== 1920 ||
+        stage.cvGl.height !== 1080 || stage.gl.getError() !== stage.gl.NO_ERROR)
+      throw Error('GPU frame did not render at 1080p');
+
+    // CPU mode renders at 320x180. Average the corresponding 6x6 GPU samples
+    // to allow for subpixel silhouettes, checkerboard edges and reflections.
+    const pixels = new Uint8Array(1920 * 1080 * 4);
+    stage.gl.readPixels(0, 0, 1920, 1080, stage.gl.RGBA, stage.gl.UNSIGNED_BYTE, pixels);
+    invoke(['f', cfg, tick], stage);
+    const canvas = stage.cv2d;
+    if (canvas.width !== 320 || canvas.height !== 180) throw Error('Unexpected CPU resolution');
+    const reference = canvas.getContext('2d').getImageData(0, 0, 320, 180).data;
+    let error = 0;
+    for (let y = 0; y < 180; y++) for (let x = 0; x < 320; x++) {
+      for (let c = 0; c < 3; c++) {
+        let sum = 0;
+        for (let j = 0; j < 6; j++) {
+          const start = ((1079 - 6*y - j) * 1920 + 6*x) * 4 + c;
+          for (let i = 0; i < 6; i++) sum += pixels[start + 4*i];
+        }
+        error += Math.abs(sum/36 - reference[(y * 320 + x) * 4 + c]);
+      }
+    }
+    const mean = error / (320 * 180 * 3);
+    if (mean > 8) throw Error('GPU/CPU mean RGB error ' + mean.toFixed(2) + ' at tick ' + tick);
+    means.push(mean.toFixed(2));
+  }
+  result.textContent = 'PASS: mean RGB errors ' + means.join(', ');
+} catch (err) {
+  result.textContent = 'FAIL: ' + err.message;
+} finally {
+  app?.unmount();
+}
+</script>
