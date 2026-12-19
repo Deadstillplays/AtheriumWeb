@@ -540,6 +540,13 @@ fn main() {
         }
         return;
     }
+    if (_str_eq_raw(cmd_p, cmd_l, "big-shaders")) {
+        print_int(fn_addr(athre_big_sun)); newline();
+        print_int(fn_addr(athre_big_vis)); newline();
+        print_int(fn_addr(athre_big_sky)); newline();
+        print_int(fn_addr(athre_big_defer)); newline();
+        return 0;
+    }
     if (_str_eq_raw(cmd_p, cmd_l, "styles")) {
         emit_styles();
         return;

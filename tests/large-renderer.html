@@ -1,0 +1,69 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ATHRE large-scene regression</title>
+<pre id="result">Running</pre>
+<div id="wath-root"></div>
+<script type="module">
+import {mountWathApp} from '../wath_runtime.js';
+
+const result = document.getElementById('result');
+const app = await mountWathApp('../site.wath', 'wath-root', 'wath');
+const invoke = app.invokeFrame.bind(app);
+const pending = [1, 2, 0, 1];
+const frames = [];
+let initialFrame = true;
+const sample = document.createElement('canvas');
+sample.width = 160;
+sample.height = 90;
+const ctx = sample.getContext('2d', {willReadFrequently: true});
+function select(attr, value) {
+  document.querySelector(`[data-wath-${attr}="${value}"]`).click();
+}
+function finish(message) {
+  result.textContent = message;
+  setTimeout(() => app.unmount(), 0);
+}
+app.invokeFrame = (args, stage) => {
+  try {
+    if (initialFrame) {
+      invoke(args, stage);
+      if (stage.lastBackend !== 'athre-gpu') throw Error('Initial 15-part frame failed');
+      initialFrame = false;
+      select('parts', 8000);
+      return;
+    }
+    // Keep the camera and lights fixed across rebuilds so medium can be replayed.
+    if ((args[1] >>> 16) !== 8000 || ((args[1] >>> 12) & 7) !== pending[0])
+      throw Error('Unexpected frame configuration');
+    args[2] = 1000;
+    invoke(args, stage);
+    if (stage.lastBackend !== 'athre-gpu' || stage.cvGl.width !== 1920 ||
+        stage.cvGl.height !== 1080 || stage.gl.getError() !== stage.gl.NO_ERROR)
+      throw Error('Expected a 1080p WebGL2 frame');
+    ctx.drawImage(stage.cvGl, 0, 0, sample.width, sample.height);
+    const pixels = ctx.getImageData(0, 0, sample.width, sample.height).data;
+    const colors = new Set();
+    for (let i = 0; i < pixels.length; i += 4)
+      colors.add((pixels[i] << 16) | (pixels[i+1] << 8) | pixels[i+2]);
+    if (colors.size < 500) throw Error('Missing scene detail');
+    frames.push(pixels);
+    pending.shift();
+    if (pending.length) {
+      select('noise', pending[0]);
+    } else {
+      for (const i of [1, 2]) {
+        if (!frames[0].some((v, j) => Math.abs(v - frames[i][j]) > 8))
+          throw Error('Noise setting had no visible effect');
+      }
+      if (!frames[0].every((v, j) => v === frames[3][j])) throw Error('Medium replay changed');
+      finish('PASS: 8000 parts at 1080p, all noise settings and deterministic replay');
+    }
+  } catch (err) {
+    finish('FAIL: ' + err.message);
+  }
+};
+select('res', 2);
+select('noise', 1);
+select('parts', 15);
+document.getElementById('wath-gl-canvas').scrollIntoView();
+</script>

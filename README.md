@@ -19,3 +19,5 @@ Official website for the **Atherium** programming language (`v0.27.0`), **Atheri
 ## Check the 1080p renderer
 
 Serve this directory with `python3 -m http.server 8000` and open [the frame regression](http://localhost:8000/tests/renderer.html) in a WebGL2 browser. It compares two 15-part GPU frames against the CPU renderer and reports the mean RGB error.
+
+[The large-scene regression](http://localhost:8000/tests/large-renderer.html) switches from 15 to 8,000 parts at 1080p, exercises all three noise settings, and checks that returning to medium reproduces the same frame.

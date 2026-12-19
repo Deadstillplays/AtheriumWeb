@@ -543,10 +543,11 @@ fn _build_athre_2d_scene(sc: int, tick_m: int) {
 }
 
 fn _big_hash_f(seed: int) -> float {
-    let h: int = (seed * 747796405) + 2891336453;
-    h = ((h >>> ((h >>> 28) + 4)) ^ h) * 277803737;
+    // PCG's permutation operates on 32-bit words; ATH integers are 64-bit.
+    let h: int = (seed * 747796405 + 2891336453) & 0xffffffff;
+    h = (((h >>> ((h >>> 28) + 4)) ^ h) * 277803737) & 0xffffffff;
     h = (h ^ (h >>> 22)) & 65535;
-    return (h * 1.0) * 0.000015259022;
+    return (h * 1.0) / 65535.0;
 }
 
 // Pure-Atherium Multi-Scale 256 - 8,000 Analytical PBR Parts Scene Builder (Calm / Medium / High Noise)
@@ -592,13 +593,11 @@ fn _build_athre_big_scene(big_sc: int, cfg: int, tick_m: int,
         let step: float = (field_r * 2.0) / (grid_w * 1.0);
 
         for (let i: int = 0; i < rem; i += 1) {
-            let s0: int = i * 17 + noise_lvl * 9973 + n_parts * 31;
+            let s0: int = i * 17 + n_parts * 31;
             let r0: float = _big_hash_f(s0 + 1);
             let r1: float = _big_hash_f(s0 + 2);
             let r2: float = _big_hash_f(s0 + 3);
             let r3: float = _big_hash_f(s0 + 4);
-            let r4: float = _big_hash_f(s0 + 5);
-            let r5: float = _big_hash_f(s0 + 6);
 
             let gx: int = i % grid_w;
             let gz: int = i / grid_w;
@@ -648,23 +647,22 @@ fn _build_athre_big_scene(big_sc: int, cfg: int, tick_m: int,
             if (max_j < 0.0) { max_j = 0.0; }
             let px: float = bx + (r0 - 0.5) * 2.0 * max_j * (0.35 + nf * 0.65);
             let pz: float = bz + (r1 - 0.5) * 2.0 * max_j * (0.35 + nf * 0.65);
-            let dist_c: float = sqrt(px * px + pz * pz);
-            if (dist_c < 3.4) {
+            if (px * px + pz * pz < 3.4 * 3.4) {
                 let ang: float = r0 * 6.2831853;
                 let rr: float = 3.6 + r1 * (field_r - 3.6);
                 px = cos(ang) * rr;
                 pz = sin(ang) * rr;
             }
 
-            let wave_y: float = (sin(px * 0.38) * cos(pz * 0.38) + 1.0) * (0.42 + nf * 1.25);
-            let chaos_y: float = r2 * r2 * nf * 3.8;
-
             if ((i % 3) != 0) {
+                let wave_y: float = (sin(px * 0.38) * cos(pz * 0.38) + 1.0) * (0.42 + nf * 1.25);
+                let chaos_y: float = r2 * r2 * nf * 3.8;
                 let py: float = rad + wave_y * 0.45 + chaos_y;
                 athre_big_add_sphere(big_sc, px, py, pz, rad, cr, cg, cb, met, rgh, refl, em);
             } else {
                 let hx: float = rad * 0.84;
                 let hz: float = rad * 0.84;
+                let r5: float = _big_hash_f(s0 + 6);
                 let hy: float = base_sz * (0.75 + r5 * (1.15 + nf * 2.50));
                 let py: float = hy + ((noise_lvl == 2 && r2 > 0.78) ? (r2 * 2.0) : 0.0);
                 // Keep architectural towers solid & satin-metallic so flat walls never camouflage into the sky

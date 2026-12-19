@@ -71,7 +71,7 @@ export function parseWath(buffer) {
   return { meta, athbin: sections[1], wasm: sections[2], gpuShaders };
 }
 
-function compileGpuProgram(gl, rawSrc) {
+function linkGpuProgram(gl, rawSrc) {
   let vsSrc = FULLSCREEN_VS;
   let fsSrc = rawSrc;
   let isTiled = false;
@@ -92,28 +92,27 @@ function compileGpuProgram(gl, rawSrc) {
   const vs = gl.createShader(gl.VERTEX_SHADER);
   gl.shaderSource(vs, vsSrc);
   gl.compileShader(vs);
-  if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) {
-    console.warn('WATH GPU VS error:', gl.getShaderInfoLog(vs));
-    gl.deleteShader(vs);
-    return null;
-  }
+
   const fs = gl.createShader(gl.FRAGMENT_SHADER);
   gl.shaderSource(fs, fsSrc);
   gl.compileShader(fs);
-  if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) {
-    console.warn('WATH GPU FS error:', gl.getShaderInfoLog(fs));
-    gl.deleteShader(vs);
-    gl.deleteShader(fs);
-    return null;
-  }
+
   const prog = gl.createProgram();
   gl.attachShader(prog, vs);
   gl.attachShader(prog, fs);
   gl.linkProgram(prog);
   gl.deleteShader(vs);
   gl.deleteShader(fs);
+  return { prog, isTiled };
+}
+
+function finishGpuProgram(gl, {prog, isTiled}) {
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
     console.warn('WATH GPU link error:', gl.getProgramInfoLog(prog));
+    for (const shader of gl.getAttachedShaders(prog) || []) {
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS))
+        console.warn('WATH GPU shader error:', gl.getShaderInfoLog(shader));
+    }
     gl.deleteProgram(prog);
     return null;
   }
@@ -138,6 +137,10 @@ function compileGpuProgram(gl, rawSrc) {
     lastArg0: null,
     lastIoGen: -1,
   };
+}
+
+function compileGpuProgram(gl, rawSrc) {
+  return finishGpuProgram(gl, linkGpuProgram(gl, rawSrc));
 }
 
 export async function loadWath(urlOrBytes, opts = {}) {
@@ -1627,6 +1630,23 @@ export async function loadWath(urlOrBytes, opts = {}) {
       const rc = Number(instance.exports.main());
       return { rc, out: outChunks.join('') };
     },
+    prepareGpuPrograms(pcs, stage) {
+      const gl = stage.gl;
+      if (!stage.parallelCompile) return true;
+      for (const pc of pcs) {
+        if (stage.glPrograms.has(pc) || stage.linking.has(pc)) continue;
+        const source = mod.gpuShaders.get(pc);
+        if (source) stage.linking.set(pc, linkGpuProgram(gl, source));
+      }
+      for (const [pc, entry] of stage.linking) {
+        if (!gl.getProgramParameter(entry.prog, stage.parallelCompile.COMPLETION_STATUS_KHR)) continue;
+        if (stage.glPrograms.has(pc)) gl.deleteProgram(entry.prog);
+        else stage.glPrograms.set(pc, finishGpuProgram(gl, entry));
+        stage.linking.delete(pc);
+        stage.curProg = null;
+      }
+      return stage.linking.size === 0;
+    },
     invokeFrame(args, stage) {
       curArgs = args;
       curStage = stage;
@@ -1735,6 +1755,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         if (activeStage.retainedVbo) gl.deleteBuffer(activeStage.retainedVbo);
         if (activeStage.retainedVao) gl.deleteVertexArray(activeStage.retainedVao);
         if (activeStage.vao) gl.deleteVertexArray(activeStage.vao);
+        for (const entry of activeStage.linking.values()) gl.deleteProgram(entry.prog);
+        if (activeStage.bigFence) gl.deleteSync(activeStage.bigFence);
         for (const e of activeStage.glPrograms.values()) {
           if (e && e.prog) gl.deleteProgram(e.prog);
         }
@@ -1903,7 +1925,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       timerExt, timerPool: [], timerRing: [{ q: null, frame: 0 }, { q: null, frame: 0 }], timerHead: 0, timerTail: 0, timerCount: 0, timerScheduled: false, frameSeq: 0,
       invColor: (isMobileTbdr && gl && typeof gl.invalidateFramebuffer === 'function') ? [gl.COLOR] : null,
       reflex: { syncs: [], realGpuMs: 0, hasRealTimer: false },
-      glPrograms: new Map(), curProg: null,
+      glPrograms: new Map(), curProg: null, linking: new Map(), bigProgramsReady: false,
+      parallelCompile: gl && gl.getExtension('KHR_parallel_shader_compile'), bigFence: null,
       ioBuf: null, ioPtr: -1, ioView: null,
       cpuMsSum: 0, dtBuf: new Float64Array(256), dtSort: new Float64Array(256), dtCount: 0, prevT: 0,
       justCompiled: false,
@@ -1911,6 +1934,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     };
     activeStage = stage;
 
+    let bigShaderIds;
     const fpsEl = document.getElementById('wath-fps');
     lastFpsT = performance.now();
     fpsFrames = 0;
@@ -2075,6 +2099,9 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         stage.timerCount = 0;
         stage.timerPool.length = 0;
         stage.glPrograms.clear();
+        stage.linking.clear();
+        stage.bigProgramsReady = false;
+        stage.bigFence = null;
         stage.curProg = null;
         stage.vao = null;
         stage.tileVaos = [];
@@ -2123,6 +2150,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         stage.memU32Buf = null;
         stage.ctxGen = (stage.ctxGen || 1) + 1;
         try { stage.timerExt = stage.gl.getExtension('EXT_disjoint_timer_query_webgl2'); } catch (_) { stage.timerExt = null; }
+        stage.parallelCompile = stage.gl.getExtension('KHR_parallel_shader_compile');
         stage.contextLost = false;
         resetFpsWindow();
         scheduleNext();
@@ -2461,6 +2489,31 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       rafId = 0;
       if ((cvGl && !cvGl.isConnected) && (cv2d && !cv2d.isConnected)) { stopAnim(); return; }
       if (!isActiveVisible()) return;
+      const bigGpu = state.demo === '0' && Number(state.parts) > 15 && state.backend === '1' && stage.gl;
+      if (stage.bigFence) {
+        const status = stage.gl.clientWaitSync(stage.bigFence, 0, 0);
+        if (bigGpu && status === stage.gl.TIMEOUT_EXPIRED) {
+          rafId = requestAnimationFrame(step);
+          return;
+        }
+        stage.gl.deleteSync(stage.bigFence);
+        stage.bigFence = null;
+      }
+      if (bigGpu && !stage.bigProgramsReady) {
+        if (stage.parallelCompile) {
+          if (!bigShaderIds) {
+            const ids = app.invoke(['big-shaders']).out.trim();
+            bigShaderIds = /^\d+(?:\s+\d+)*$/.test(ids) ? ids.split(/\s+/).map(Number) : [];
+          }
+          if (!app.prepareGpuPrograms(bigShaderIds, stage)) {
+            if (fpsEl) fpsEl.textContent = 'Preparing scene shaders…';
+            rafId = requestAnimationFrame(step);
+            return;
+          }
+        }
+        stage.bigProgramsReady = true;
+      }
+
       const t0 = performance.now();
       const dtSec = lastRafT ? Math.min(0.05, Math.max(0.001, (rafTs - lastRafT) * 0.001)) : (1 / 60);
       lastRafT = rafTs;
@@ -2545,6 +2598,10 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         app.invokeFrame(activeArgs, stage);
       }
 
+      // Keep at most one large scene frame in flight. Poll on the next rAF.
+      if (bigGpu && stage.lastBackend === 'athre-gpu') {
+        stage.bigFence = stage.gl.fenceSync(stage.gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      }
       const now = performance.now();
       if (stage.justCompiled) {
         stage.prevT = rafTs;
