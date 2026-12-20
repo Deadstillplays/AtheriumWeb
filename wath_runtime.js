@@ -526,6 +526,7 @@ export async function loadWath(urlOrBytes, opts = {}) {
               gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32UI, 1024, allocRows);
               curStage.gbufRing[s] = tex;
               curStage.gbufRows[s] = allocRows;
+              curStage.retainedReady = false;
             } else {
               gl.bindTexture(gl.TEXTURE_2D, tex);
             }
@@ -1294,6 +1295,12 @@ export async function loadWath(urlOrBytes, opts = {}) {
             const blen = Number(r3) | 0;
             const [p, n] = safeRange(r2, BigInt(Math.max(0, blen)));
             const bufObj = gl.createBuffer();
+            if (tgt === gl.ELEMENT_ARRAY_BUFFER) {
+              if (!glUser.vao) glUser.vao = gl.createVertexArray();
+              gl.bindVertexArray(glUser.vao); curStage.curVao = glUser.vao;
+            } else {
+              curStage.curArrayBuf = bufObj;
+            }
             gl.bindBuffer(tgt, bufObj);
             gl.bufferData(tgt, u8.subarray(p, p + n), Number(r4) !== 0 ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW);
             const bid = glUser.nextId++; glUser.bufs.set(bid, { tgt, obj: bufObj }); return BigInt(bid);
@@ -1302,13 +1309,16 @@ export async function loadWath(urlOrBytes, opts = {}) {
             const b = glUser.bufs.get(Number(r1) | 0);
             if (!b) return -1n;
             const [p, n] = safeRange(r3, BigInt(Math.max(0, Number(r4) | 0)));
+            if (b.tgt === gl.ARRAY_BUFFER) curStage.curArrayBuf = b.obj;
             gl.bindBuffer(b.tgt, b.obj); gl.bufferSubData(b.tgt, Number(r2) | 0, u8.subarray(p, p + n));
             return 0n;
           }
           if (op === 8) {
             const w = Number(r1) | 0, h = Number(r2) | 0, fmt = Number(r3) | 0;
             if (w <= 0 || h <= 0) return -1n;
-            const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
+            const tex = gl.createTexture();
+            gl.activeTexture(gl.TEXTURE3);
+            gl.bindTexture(gl.TEXTURE_2D, tex);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
             if (r4 !== 0n && Number(r5) > 0) {
@@ -1327,9 +1337,14 @@ export async function loadWath(urlOrBytes, opts = {}) {
           }
           if (op === 10) {
             const modes = [gl.TRIANGLES, gl.LINES, gl.POINTS];
-            const mode = modes[Number(r1) & 3] || gl.TRIANGLES, cnt = Number(r2) | 0, eb = Number(r3) | 0, ic = Number(r5) | 0;
+            const mode = modes[Number(r1) & 3] || gl.TRIANGLES, cnt = Number(r2) | 0, eb = Number(r3) | 0, vb = Number(r4) | 0, ic = Number(r5) | 0;
             if (!glUser.vao) glUser.vao = gl.createVertexArray();
             gl.bindVertexArray(glUser.vao); curStage.curVao = glUser.vao;
+            if (vb > 0) {
+              const vbo = glUser.bufs.get(vb); if (!vbo) return -1n;
+              gl.bindBuffer(gl.ARRAY_BUFFER, vbo.obj);
+              curStage.curArrayBuf = vbo.obj;
+            }
             if (eb > 0) {
               const ebo = glUser.bufs.get(eb); if (!ebo) return -1n;
               gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ebo.obj);
@@ -1341,12 +1356,54 @@ export async function loadWath(urlOrBytes, opts = {}) {
             }
             return 0n;
           }
+          if (op === 12) {
+            const pk = Number(r1) | 0;
+            const idx = pk & 255, sz = (pk >> 8) & 255, tyK = (pk >> 16) & 255, norm = ((pk >> 24) & 255) !== 0;
+            const stride = Number(r2) | 0, offset = Number(r3) | 0, vb = Number(r4) | 0, divisor = Number(r5) | 0;
+            if (!glUser.vao) glUser.vao = gl.createVertexArray();
+            gl.bindVertexArray(glUser.vao); curStage.curVao = glUser.vao;
+            if (vb > 0) {
+              const vbo = glUser.bufs.get(vb); if (!vbo) return -1n;
+              gl.bindBuffer(gl.ARRAY_BUFFER, vbo.obj);
+              curStage.curArrayBuf = vbo.obj;
+            }
+            const glTy = (tyK === 1) ? gl.UNSIGNED_BYTE : (tyK === 2) ? gl.INT : gl.FLOAT;
+            gl.enableVertexAttribArray(idx);
+            if (tyK === 2) gl.vertexAttribIPointer(idx, sz, glTy, stride, offset);
+            else gl.vertexAttribPointer(idx, sz, glTy, norm, stride, offset);
+            gl.vertexAttribDivisor(idx, Math.max(0, divisor));
+            return 0n;
+          }
           if (op === 13) {
             const k = Number(r1) | 0, rid = Number(r2) | 0;
-            if (k === 0) { const p = glUser.progs.get(rid); if (p) gl.deleteProgram(p); glUser.progs.delete(rid); }
-            else if (k === 1) { const b = glUser.bufs.get(rid); if (b) gl.deleteBuffer(b.obj); glUser.bufs.delete(rid); }
+            if (k === 0) { const p = glUser.progs.get(rid); if (p) gl.deleteProgram(p); glUser.progs.delete(rid); if (curStage.curProg === p) curStage.curProg = null; }
+            else if (k === 1) { const b = glUser.bufs.get(rid); if (b) gl.deleteBuffer(b.obj); glUser.bufs.delete(rid); if (b && curStage.curArrayBuf === b.obj) curStage.curArrayBuf = null; }
             else if (k === 2) { const t = glUser.texs.get(rid); if (t) gl.deleteTexture(t); glUser.texs.delete(rid); }
             else if (k === 3) { const s = glUser.shaders.get(rid); if (s) gl.deleteShader(s); glUser.shaders.delete(rid); }
+            else if (k === 4 && glUser.locs) { glUser.locs.delete(rid); }
+            return 0n;
+          }
+          if (op === 14) {
+            const pr = glUser.progs.get(Number(r1) | 0);
+            if (!pr) return -1n;
+            const loc = gl.getUniformLocation(pr, readAthStr(r2));
+            if (!loc) return -1n;
+            if (!glUser.locs) glUser.locs = new Map();
+            const lid = glUser.nextId++;
+            glUser.locs.set(lid, loc);
+            return BigInt(lid);
+          }
+          if (op === 15) {
+            const loc = glUser.locs && glUser.locs.get(Number(r1) | 0);
+            const cnt = Number(r2) | 0;
+            if (!loc || (cnt !== 1 && cnt !== 2 && cnt !== 3 && cnt !== 4 && cnt !== 16)) return -1n;
+            const [p, n] = safeRange(r3, BigInt(cnt * 4));
+            const fv = new Float32Array(memBuf, p, cnt);
+            if (cnt === 1) gl.uniform1fv(loc, fv);
+            else if (cnt === 2) gl.uniform2fv(loc, fv);
+            else if (cnt === 3) gl.uniform3fv(loc, fv);
+            else if (cnt === 4) gl.uniform4fv(loc, fv);
+            else gl.uniformMatrix4fv(loc, false, fv);
             return 0n;
           }
           return -1n;
