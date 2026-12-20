@@ -802,7 +802,7 @@ export async function loadWath(urlOrBytes, opts = {}) {
             gl.uniform4fv(entry.uIo, curStage.ioView);
             entry.lastIoGen = curStage.ioGen;
           }
-          gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
+          gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
           if (id === 0xA7) {
             curStage.lastBackend = 'athre-gpu';
             curStage.lastW = w;
@@ -1756,7 +1756,9 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         if (activeStage.retainedVao) gl.deleteVertexArray(activeStage.retainedVao);
         if (activeStage.vao) gl.deleteVertexArray(activeStage.vao);
         for (const entry of activeStage.linking.values()) gl.deleteProgram(entry.prog);
-        if (activeStage.bigFence) gl.deleteSync(activeStage.bigFence);
+        if (activeStage.bigFences && activeStage.bigFences.length) {
+          while (activeStage.bigFences.length) gl.deleteSync(activeStage.bigFences.shift());
+        }
         for (const e of activeStage.glPrograms.values()) {
           if (e && e.prog) gl.deleteProgram(e.prog);
         }
@@ -1926,7 +1928,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       invColor: (isMobileTbdr && gl && typeof gl.invalidateFramebuffer === 'function') ? [gl.COLOR] : null,
       reflex: { syncs: [], realGpuMs: 0, hasRealTimer: false },
       glPrograms: new Map(), curProg: null, linking: new Map(), bigProgramsReady: false,
-      parallelCompile: gl && gl.getExtension('KHR_parallel_shader_compile'), bigFence: null,
+      parallelCompile: gl && gl.getExtension('KHR_parallel_shader_compile'), bigFences: [],
       ioBuf: null, ioPtr: -1, ioView: null,
       cpuMsSum: 0, dtBuf: new Float64Array(256), dtSort: new Float64Array(256), dtCount: 0, prevT: 0,
       justCompiled: false,
@@ -2101,7 +2103,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         stage.glPrograms.clear();
         stage.linking.clear();
         stage.bigProgramsReady = false;
-        stage.bigFence = null;
+        stage.bigFences = [];
         stage.curProg = null;
         stage.vao = null;
         stage.tileVaos = [];
@@ -2490,14 +2492,17 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       if ((cvGl && !cvGl.isConnected) && (cv2d && !cv2d.isConnected)) { stopAnim(); return; }
       if (!isActiveVisible()) return;
       const bigGpu = state.demo === '0' && Number(state.parts) > 15 && state.backend === '1' && stage.gl;
-      if (stage.bigFence) {
-        const status = stage.gl.clientWaitSync(stage.bigFence, 0, 0);
+      if (stage.bigFences && stage.bigFences.length >= 2) {
+        const oldest = stage.bigFences[0];
+        const status = stage.gl.clientWaitSync(oldest, 0, 0);
         if (bigGpu && status === stage.gl.TIMEOUT_EXPIRED) {
           rafId = requestAnimationFrame(step);
           return;
         }
-        stage.gl.deleteSync(stage.bigFence);
-        stage.bigFence = null;
+        stage.gl.deleteSync(oldest);
+        stage.bigFences.shift();
+      } else if (!bigGpu && stage.bigFences && stage.bigFences.length) {
+        while (stage.bigFences.length) stage.gl.deleteSync(stage.bigFences.shift());
       }
       if (bigGpu && !stage.bigProgramsReady) {
         if (stage.parallelCompile) {
@@ -2598,9 +2603,9 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         app.invokeFrame(activeArgs, stage);
       }
 
-      // Keep at most one large scene frame in flight. Poll on the next rAF.
+      // 2-deep fence ring across 3-slot gbufRing keeps CPU and GPU overlapped.
       if (bigGpu && stage.lastBackend === 'athre-gpu') {
-        stage.bigFence = stage.gl.fenceSync(stage.gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        stage.bigFences.push(stage.gl.fenceSync(stage.gl.SYNC_GPU_COMMANDS_COMPLETE, 0));
       }
       const now = performance.now();
       if (stage.justCompiled) {
