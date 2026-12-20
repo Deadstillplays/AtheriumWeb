@@ -1757,7 +1757,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     lowLatency: true, // Direct zero-copy WebGL2 Reflex + raw unadjusted Pointer Lock camera
     touchPad: isCoarsePointer,
     theme: (() => { try { return localStorage.getItem('ath_theme') || 'auto'; } catch (_) { return 'auto'; } })(),
-    hashInput: 'Atherium v0.32.0',
+    hashInput: 'Atherium v0.33.0',
   };
   applyTheme(state.theme);
 

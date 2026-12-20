@@ -1,6 +1,6 @@
 # AtheriumWeb — Powered 100% by WebAtherium (`.wath`)
 
-Official website for the **Atherium** programming language (`v0.32.0`), **AtheriumExtra**, and **Atherium Studio** — compiled directly from pure Atherium source code (`src/site.ath`) into a CRC32-verified WebAtherium binary module (**`site.wath`**) running live in the browser via WebAssembly SIMD128 and compiler-emitted `.athbin` → GLSL ES 3.00 GPU shaders (`WATH_SEC_GPU`).
+Official website for the **Atherium** programming language (`v0.33.0`), **AtheriumExtra**, and **Atherium Studio** — compiled directly from pure Atherium source code (`src/site.ath`) into a CRC32-verified WebAtherium binary module (**`site.wath`**) running live in the browser via WebAssembly SIMD128 and compiler-emitted `.athbin` → GLSL ES 3.00 GPU shaders (`WATH_SEC_GPU`).
 
 > **Zero Hosted Downloads:** AtheriumWeb contains **no** downloadable binaries, libraries, plugins, themes, or zip archives. Every link points cleanly to its external GitHub repository (`Deadstillplays/Atherium`, `Deadstillplays/AtheriumExtra`, `Deadstillplays/AtheriumStudio`).
 
