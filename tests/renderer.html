@@ -1,19 +1,22 @@
 <!doctype html>
 <meta charset="utf-8">
+<base href="../">
+<link rel="icon" href="assets/atherium-logo.png">
 <title>ATHRE WebGL2 frame regression</title>
 <pre id="result">Running</pre>
 <div id="wath-root"></div>
 <script type="module">
-import {mountWathApp} from '../wath_runtime.js';
+import {mountWathApp} from './wath_runtime.js';
 
 // Run one animation callback synchronously so we can read the WebGL back buffer
 // before the compositor discards it. The playground initializes its normal stage.
 let nextFrame;
+const originalRequestFrame = window.requestAnimationFrame;
 window.requestAnimationFrame = callback => { nextFrame = callback; return 1; };
 const result = document.getElementById('result');
 let app;
 try {
-  app = await mountWathApp('../site.wath', 'wath-root', 'wath');
+  app = await mountWathApp('./site.wath', 'wath-root', 'wath');
   document.querySelector('[data-wath-res="2"]').click();
   document.querySelector('[data-wath-parts="15"]').click();
   const invoke = app.invokeFrame.bind(app);
@@ -59,6 +62,7 @@ try {
 } catch (err) {
   result.textContent = 'FAIL: ' + err.message;
 } finally {
+  window.requestAnimationFrame = originalRequestFrame;
   app?.unmount();
 }
 </script>

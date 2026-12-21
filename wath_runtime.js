@@ -731,7 +731,23 @@ export async function loadWath(urlOrBytes, opts = {}) {
             curStage.ioGen++;
             if (id === 0xA7 && curStage.invColor) gl.invalidateFramebuffer(gl.FRAMEBUFFER, curStage.invColor);
           }
-          if ((flags & 2) !== 0 && curStage.retainedVao && curStage.retainedVbo) {
+          if ((flags & 2) !== 0) {
+            // Allocate on the first retained draw, including after leaving a large scene.
+            if (!curStage.retainedVbo) {
+              curStage.retainedVao = gl.createVertexArray();
+              curStage.retainedVbo = gl.createBuffer();
+              curStage.retainedCap = 0;
+              gl.bindVertexArray(curStage.retainedVao);
+              gl.bindBuffer(gl.ARRAY_BUFFER, curStage.retainedVbo);
+              curStage.curVao = curStage.retainedVao;
+              curStage.curArrayBuf = curStage.retainedVbo;
+              gl.enableVertexAttribArray(0);
+              gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 24, 0);
+              gl.vertexAttribDivisor(0, 1);
+              gl.enableVertexAttribArray(1);
+              gl.vertexAttribIPointer(1, 2, gl.UNSIGNED_INT, 24, 16);
+              gl.vertexAttribDivisor(1, 1);
+            }
             // Generic GPU-resident retained instance VBO path (0 bytes IPC when bit2=0 and already uploaded!)
             if (curStage.curVao !== curStage.retainedVao) {
               gl.bindVertexArray(curStage.retainedVao);
@@ -1772,6 +1788,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
   const cam = { mode: 0, ex: 0, ey: 2.65, ez: 7.8, yaw: Math.PI, pitch: -0.20, animate: false, spin: false, spinT: 0, frozenTick: 0 };
   let rafId = 0;
   let activeStage = null;
+  // Wasm keeps scene data across route changes and large-scene teardown.
+  let gpuGeneration = 0;
   let frameTick = 0;
   let lastFpsT = performance.now();
   let fpsFrames = 0;
@@ -1795,7 +1813,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     if (st.retainedVao) { gl.deleteVertexArray(st.retainedVao); st.retainedVao = null; }
     st.retainedReady = false;
     st.retainedCount = 0;
-    st.bigProgramsReady = false;
+    // The programs survive scene changes, but Wasm must repopulate the new textures.
+    st.ctxGen = ++gpuGeneration;
     if (includeFences && st.bigFences && st.bigFences.length) {
       while (st.bigFences.length) gl.deleteSync(st.bigFences.shift());
     }
@@ -1845,13 +1864,15 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     }
   }
 
-  function resetFpsWindow() {
-    lastFpsT = performance.now();
+  function resetFpsWindow(keepFrameInterval = false) {
+    // Include the transition in the next hitch report, even if linking takes several rAFs.
+    const previous = keepFrameInterval && activeStage ? activeStage.prevT : 0;
+    lastFpsT = previous || performance.now();
     fpsFrames = 0;
     if (activeStage) {
       activeStage.cpuMsSum = 0;
       activeStage.dtCount = 0;
-      activeStage.prevT = 0;
+      activeStage.prevT = previous;
       activeStage.frameSeq = 0;
       if (activeStage.reflex) {
         activeStage.reflex.hasRealTimer = false;
@@ -1951,28 +1972,15 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         g.vertexAttribIPointer(1, 2, g.UNSIGNED_INT, 24, 16);
         g.vertexAttribDivisor(1, 1);
       }
-      const rcap = 8192;
-      const rvao = g.createVertexArray();
-      const rvbo = g.createBuffer();
-      g.bindVertexArray(rvao);
-      g.bindBuffer(g.ARRAY_BUFFER, rvbo);
-      g.bufferData(g.ARRAY_BUFFER, rcap * 24, g.DYNAMIC_DRAW);
-      g.enableVertexAttribArray(0);
-      g.vertexAttribPointer(0, 4, g.FLOAT, false, 24, 0);
-      g.vertexAttribDivisor(0, 1);
-      g.enableVertexAttribArray(1);
-      g.vertexAttribIPointer(1, 2, g.UNSIGNED_INT, 24, 16);
-      g.vertexAttribDivisor(1, 1);
       g.bindVertexArray(v);
-      return { vao: v, tileVaos: tvas, tileVbos: tbs, tileCap: tcap, retainedVao: rvao, retainedVbo: rvbo, retainedCap: rcap };
+      return { vao: v, tileVaos: tvas, tileVbos: tbs, tileCap: tcap };
     };
-    let vao = null, tileVaos = [], tileVbos = [], tileCap = 32768, retainedVao = null, retainedVbo = null, retainedCap = 8192;
+    let vao = null, tileVaos = [], tileVbos = [], tileCap = 32768;
     let maxDim = 4096;
     let timerExt = null;
     if (gl) {
       const gs = initGlState(gl);
       vao = gs.vao; tileVaos = gs.tileVaos; tileVbos = gs.tileVbos; tileCap = gs.tileCap;
-      retainedVao = gs.retainedVao; retainedVbo = gs.retainedVbo; retainedCap = gs.retainedCap;
       try { timerExt = gl.getExtension('EXT_disjoint_timer_query_webgl2'); } catch (_) {}
       try {
         const mTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
@@ -1994,8 +2002,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     const isMobileTbdr = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
     const stage = {
       ctx2d, cv2d, gl, cvGl, vao, tileVaos, tileVbos, tileSlot: 0, tileCap, tileOff: 0, tileLastOff: [0, 0, 0],
-      retainedVao, retainedVbo, retainedCap, retainedReady: false, retainedCount: 0, retainedPtr: -1,
-      curVao: vao, curArrayBuf: null, ioGen: 0, maxDim, contextLost: false, ctxGen: 1, rootEl: root,
+      retainedVao: null, retainedVbo: null, retainedCap: 0, retainedReady: false, retainedCount: 0, retainedPtr: -1,
+      curVao: vao, curArrayBuf: null, ioGen: 0, maxDim, contextLost: false, ctxGen: ++gpuGeneration, rootEl: root,
       curTarget: 0, gbufRing: [null, null, null], gbufRows: [0, 0, 0], gbufIdx: 2, memU32Buf: null, memU32: null,
       visFbo: null, visTex: null, visDrb: null, visW: 0, visH: 0, zeroU4: new Uint32Array(4),
       sunFbo: null, smapTex: null, sunW: 0, sunH: 0,
@@ -2012,6 +2020,26 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     activeStage = stage;
 
     let bigShaderIds;
+    let warmupId = null;
+    const prepareBigPrograms = () => {
+      if (stage.parallelCompile) {
+        if (!bigShaderIds) {
+          const ids = app.invoke(['big-shaders']).out.trim();
+          bigShaderIds = /^\d+(?:\s+\d+)*$/.test(ids) ? ids.split(/\s+/).map(Number) : [];
+        }
+        stage.bigProgramsReady = app.prepareGpuPrograms(bigShaderIds, stage);
+      } else {
+        // Without the extension, leave synchronous compilation to the first draw.
+        stage.bigProgramsReady = true;
+      }
+      return stage.bigProgramsReady;
+    };
+    const warmBigPrograms = () => {
+      warmupId = null;
+      if (activeStage !== stage || !isActiveVisible() || stage.bigProgramsReady ||
+          state.demo !== '0' || state.backend !== '1' || Number(state.parts) > 15) return;
+      prepareBigPrograms();
+    };
     const fpsEl = document.getElementById('wath-fps');
     lastFpsT = performance.now();
     fpsFrames = 0;
@@ -2208,9 +2236,6 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         stage.tileSlot = 0;
         stage.tileCap = gs.tileCap;
         stage.tileLastOff = [0, 0, 0];
-        stage.retainedVao = gs.retainedVao;
-        stage.retainedVbo = gs.retainedVbo;
-        stage.retainedCap = gs.retainedCap;
         stage.retainedReady = false;
         stage.retainedCount = 0;
         stage.curVao = gs.vao;
@@ -2225,7 +2250,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         stage.ioBuf = null;
         stage.memU32 = null;
         stage.memU32Buf = null;
-        stage.ctxGen = (stage.ctxGen || 1) + 1;
+        stage.ctxGen = ++gpuGeneration;
         try { stage.timerExt = stage.gl.getExtension('EXT_disjoint_timer_query_webgl2'); } catch (_) { stage.timerExt = null; }
         stage.parallelCompile = stage.gl.getExtension('KHR_parallel_shader_compile');
         stage.contextLost = false;
@@ -2274,6 +2299,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
 
     const ptrCleanups = [];
     stage.cleanupKeys = () => {
+      if (warmupId !== null) window.cancelIdleCallback(warmupId);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
@@ -2540,7 +2566,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       const g = stage.gl, ext = stage.timerExt;
       const seq = stage.frameSeq++;
       // GPU timer queries can serialize the pipeline / demote zero-copy scanout on Intel+ANGLE: keep them rare.
-      const sampleThis = ((seq % 90) === 0);
+      // Keep timer queries out of the first frame after a scene or noise change.
+      const sampleThis = ((seq % 90) === 6);
       if (sampleThis && g && ext && !stage.contextLost && stage.timerCount < 2) {
         const q = stage.timerPool.length > 0 ? stage.timerPool.pop() : g.createQuery();
         g.beginQuery(ext.TIME_ELAPSED_EXT, q);
@@ -2587,19 +2614,10 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       } else if (stage.gl && (stage.visFbo || stage.sunFbo || stage.retainedVbo || (stage.gbufRing && stage.gbufRing.some(Boolean)) || (stage.bigFences && stage.bigFences.length))) {
         releaseBigGpuResources(stage.gl, stage, true);
       }
-      if (bigGpu && !stage.bigProgramsReady) {
-        if (stage.parallelCompile) {
-          if (!bigShaderIds) {
-            const ids = app.invoke(['big-shaders']).out.trim();
-            bigShaderIds = /^\d+(?:\s+\d+)*$/.test(ids) ? ids.split(/\s+/).map(Number) : [];
-          }
-          if (!app.prepareGpuPrograms(bigShaderIds, stage)) {
-            if (fpsEl) fpsEl.textContent = 'Preparing scene shaders…';
-            rafId = requestAnimationFrame(step);
-            return;
-          }
-        }
-        stage.bigProgramsReady = true;
+      if (bigGpu && !stage.bigProgramsReady && !prepareBigPrograms()) {
+        if (fpsEl) fpsEl.textContent = 'Preparing scene shaders…';
+        rafId = requestAnimationFrame(step);
+        return;
       }
 
       const t0 = performance.now();
@@ -2685,13 +2703,20 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         app.invokeFrame(activeArgs, stage);
       }
 
+      // Start linking after the small scene has drawn. Poll at most once per
+      // frame in idle time. An early switch continues the same pending links.
+      if (!bigGpu && !stage.bigProgramsReady && stage.parallelCompile && warmupId === null &&
+          state.demo === '0' && state.backend === '1' && typeof window.requestIdleCallback === 'function') {
+        warmupId = window.requestIdleCallback(warmBigPrograms);
+      }
+
       // 2-deep fence ring across 3-slot gbufRing keeps CPU and GPU overlapped (1-deep + flush under Reflex).
       if (bigGpu && stage.lastBackend === 'athre-gpu') {
         stage.bigFences.push(stage.gl.fenceSync(stage.gl.SYNC_GPU_COMMANDS_COMPLETE, 0));
         if (useReflex3D) stage.gl.flush();
       }
       const now = performance.now();
-      if (stage.justCompiled) {
+      if (stage.justCompiled && !stage.prevT) {
         stage.prevT = rafTs;
         lastFpsT = now;
         fpsFrames = 0;
@@ -2824,14 +2849,14 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       state.parts = partsBtn.getAttribute('data-wath-parts');
       if (cam.spin) { cam.spinT = 0; cam.mode = 1; } else { cam.mode = 0; }
       syncCanvasPills();
-      resetFpsWindow();
+      resetFpsWindow(true);
       return;
     }
     const noiseBtn = ev.target.closest('[data-wath-noise]');
     if (noiseBtn) {
       state.noise = noiseBtn.getAttribute('data-wath-noise');
       syncCanvasPills();
-      resetFpsWindow();
+      resetFpsWindow(true);
       return;
     }
     const bkBtn = ev.target.closest('[data-wath-backend]');

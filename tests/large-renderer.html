@@ -1,17 +1,22 @@
 <!doctype html>
 <meta charset="utf-8">
+<base href="../">
+<link rel="icon" href="assets/atherium-logo.png">
 <title>ATHRE large-scene regression</title>
 <pre id="result">Running</pre>
 <div id="wath-root"></div>
 <script type="module">
-import {mountWathApp} from '../wath_runtime.js';
+import {mountWathApp} from './wath_runtime.js';
 
 const result = document.getElementById('result');
-const app = await mountWathApp('../site.wath', 'wath-root', 'wath');
+const app = await mountWathApp('./site.wath', 'wath-root', 'wath');
 const invoke = app.invokeFrame.bind(app);
 const pending = [1, 2, 0, 1];
 const frames = [];
-let initialFrame = true;
+const waitForWarmup = new URLSearchParams(location.search).has('warm');
+let started = 0;
+let programs;
+let reentering = false;
 const sample = document.createElement('canvas');
 sample.width = 160;
 sample.height = 90;
@@ -25,10 +30,16 @@ function finish(message) {
 }
 app.invokeFrame = (args, stage) => {
   try {
-    if (initialFrame) {
+    if ((args[1] >>> 16) === 15) {
       invoke(args, stage);
       if (stage.lastBackend !== 'athre-gpu') throw Error('Initial 15-part frame failed');
-      initialFrame = false;
+      if (stage.retainedVbo || stage.visFbo || stage.sunFbo || stage.gbufRing.some(Boolean))
+        throw Error('Small scene retained large GPU resources');
+      if (waitForWarmup && stage.parallelCompile && window.requestIdleCallback && !stage.bigProgramsReady) {
+        if (!started) started = performance.now();
+        if (performance.now() - started > 10000) throw Error('Idle shader preparation timed out');
+        return;
+      }
       select('parts', 8000);
       return;
     }
@@ -40,12 +51,22 @@ app.invokeFrame = (args, stage) => {
     if (stage.lastBackend !== 'athre-gpu' || stage.cvGl.width !== 1920 ||
         stage.cvGl.height !== 1080 || stage.gl.getError() !== stage.gl.NO_ERROR)
       throw Error('Expected a 1080p WebGL2 frame');
+    if (!stage.retainedReady || !stage.retainedVbo || !stage.gbufRing.every(Boolean))
+      throw Error('Large scene did not upload textures and retained instances');
+    if (!programs) programs = new Map(stage.glPrograms);
+    for (const [pc, entry] of programs)
+      if (stage.glPrograms.get(pc) !== entry) throw Error('Shader program was replaced');
     ctx.drawImage(stage.cvGl, 0, 0, sample.width, sample.height);
     const pixels = ctx.getImageData(0, 0, sample.width, sample.height).data;
     const colors = new Set();
     for (let i = 0; i < pixels.length; i += 4)
       colors.add((pixels[i] << 16) | (pixels[i+1] << 8) | pixels[i+2]);
     if (colors.size < 500) throw Error('Missing scene detail');
+    if (reentering) {
+      if (!frames[0].every((v, j) => v === pixels[j])) throw Error('Large scene changed after re-entry');
+      finish('PASS: 8000 parts at 1080p, all noise settings, deterministic replay and 8000 → 15 → 8000');
+      return;
+    }
     frames.push(pixels);
     pending.shift();
     if (pending.length) {
@@ -56,7 +77,9 @@ app.invokeFrame = (args, stage) => {
           throw Error('Noise setting had no visible effect');
       }
       if (!frames[0].every((v, j) => v === frames[3][j])) throw Error('Medium replay changed');
-      finish('PASS: 8000 parts at 1080p, all noise settings and deterministic replay');
+      reentering = true;
+      pending.push(1);
+      select('parts', 15);
     }
   } catch (err) {
     finish('FAIL: ' + err.message);

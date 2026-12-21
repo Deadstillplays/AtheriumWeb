@@ -13,8 +13,9 @@
 <body style="margin:0;background:#0b0b0e;color:#e2e2e8;font-family:'DejaVu Sans Mono',ui-monospace,monospace;">
   <div id="wath-root"><div style="max-width:960px;margin:64px auto;padding:24px;color:#9494a3;font-size:14px;">Booting <strong>site.wath</strong> (License v2.0)...</div></div>
   <script type="module">
-    import { mountWathApp } from './wath_runtime.js?v=f050538e06a6';
-    mountWathApp('./site.wath?v=f050538e06a6', 'wath-root', 'license').catch((err) => {
+    const V = '2397929acdde';
+    const { mountWathApp } = await import('./wath_runtime.js?v=' + V);
+    mountWathApp('./site.wath?v=' + V, 'wath-root', 'license').catch((err) => {
       document.getElementById('wath-root').textContent = 'WebAtherium boot error: ' + err;
     });
   </script>
