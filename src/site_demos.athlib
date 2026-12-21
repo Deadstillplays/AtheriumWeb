@@ -550,12 +550,19 @@ fn _big_hash_f(seed: int) -> float {
     return (h * 1.0) / 65535.0;
 }
 
-// Pure-Atherium Multi-Scale 256 - 8,000 Analytical PBR Parts Scene Builder (Calm / Medium / High Noise)
+inline fn _demo_wrap_2pi(a: float) -> float {
+    let q: float = a * 0.15915494309189535;
+    let k: int = to_int(q);
+    if ((k * 1.0) > q) { k -= 1; }
+    return a - (k * 1.0) * 6.283185307179586;
+}
+
+// Pure-Atherium Multi-Scale 256 - 50,000 Analytical PBR Parts Scene Builder (Calm / Medium / High Noise)
 // Packed cfg (<= 8 register args, zero stack-arg spilling):
-//   bits 0..3: demo_id | bits 4..6: res_mode | bit 7: use_gpu | bits 8..11: cam_mode | bits 12..14: noise_lvl | bits 16..30: parts_cnt
+//   bits 0..3: demo_id | bits 4..6: res_mode | bit 7: use_gpu | bits 8..11: cam_mode | bits 12..14: noise_lvl | bits 16..31: parts_cnt
 fn _build_athre_big_scene(big_sc: int, cfg: int, tick_m: int,
                           ex_mm: int, ey_mm: int, ez_mm: int, yaw_m: int, pitch_m: int) {
-    let n_parts: int = (cfg >>> 16) & 32767;
+    let n_parts: int = (cfg >>> 16) & 65535;
     let noise_lvl: int = (cfg >>> 12) & 7;
     let cam_mode: int = (cfg >>> 8) & 15;
     let aspect: float = 1.7777778;
@@ -564,19 +571,20 @@ fn _build_athre_big_scene(big_sc: int, cfg: int, tick_m: int,
     let cur_mag: int = load64(meta + 0);
     let cur_n: int = load32(meta + 8);
     let cur_nl: int = load32(meta + 12);
+    let cur_anim: int = load32(meta + 32);
     let anim_on: int = (cam_mode >> 1) & 1;
     let need_build: int = 0;
-    if (cur_mag != 0x41424947 || cur_n != n_parts || cur_nl != noise_lvl) {
+    if (cur_mag != 0x41424947 || cur_n != n_parts || cur_nl != noise_lvl || (n_parts > 8192 && cur_anim != anim_on)) {
         need_build = 1;
     }
 
     let nf: float = (noise_lvl == 0) ? 0.18 : ((noise_lvl == 1) ? 0.60 : 1.00);
-    let field_r: float = (n_parts <= 256) ? 10.5 : ((n_parts <= 1024) ? 15.5 : ((n_parts <= 2048) ? 19.5 : ((n_parts <= 4000) ? 23.5 : 29.0)));
+    let field_r: float = (n_parts <= 256) ? 10.5 : ((n_parts <= 1024) ? 15.5 : ((n_parts <= 2048) ? 19.5 : ((n_parts <= 4000) ? 23.5 : ((n_parts <= 8192) ? 29.0 : ((n_parts <= 16384) ? 40.0 : 68.0)))));
 
     if (need_build != 0) {
-        athre_big_init(big_sc);
+        athre_big_init_ex(big_sc, (n_parts > 8192) ? n_parts : 8192);
         athre_big_set_ground(big_sc, 0.0, 0.78, 0.45);
-        athre_big_set_fog(big_sc, (n_parts <= 256) ? 0.014 : ((n_parts <= 1024) ? 0.010 : ((n_parts <= 4000) ? 0.008 : 0.0065)));
+        athre_big_set_fog(big_sc, (n_parts <= 256) ? 0.014 : ((n_parts <= 1024) ? 0.010 : ((n_parts <= 4000) ? 0.008 : ((n_parts <= 8192) ? 0.0065 : ((n_parts <= 16384) ? 0.0048 : 0.0030)))));
         athre_big_set_sun(big_sc, 0.58, 0.74, 0.34, 1.0, 0.93, 0.80, 1.65);
         athre_big_set_sky(big_sc, 0.34, 0.43, 0.60, 0.04, 0.09, 0.24);
 
@@ -639,7 +647,7 @@ fn _build_athre_big_scene(big_sc: int, cfg: int, tick_m: int,
                 }
             }
 
-            let base_sz: float = (n_parts <= 256) ? 0.42 : ((n_parts <= 1024) ? 0.34 : ((n_parts <= 2048) ? 0.30 : ((n_parts <= 4000) ? 0.26 : 0.23)));
+            let base_sz: float = (n_parts <= 256) ? 0.42 : ((n_parts <= 1024) ? 0.34 : ((n_parts <= 2048) ? 0.30 : ((n_parts <= 4000) ? 0.26 : ((n_parts <= 8192) ? 0.23 : ((n_parts <= 16384) ? 0.21 : 0.20)))));
             let rad: float = base_sz * (0.55 + r3 * (0.55 + nf * 0.42));
             if (em > 0.0) { rad = base_sz * (0.58 + r3 * 0.22); }
             // Cell-bounded jitter eliminates ugly overlapping clip-soup across all noise levels!
@@ -676,44 +684,66 @@ fn _build_athre_big_scene(big_sc: int, cfg: int, tick_m: int,
                 }
             }
         }
-        athre_big_set_rot(big_sc, t * 0.95, 0.0 - t * 1.35);
+        let rot0: float = _demo_wrap_2pi(t * 0.95);
+        let rot1: float = 0.0 - _demo_wrap_2pi(t * 1.35);
+        if (n_parts > 8192) {
+            athre_big_set_wave_anim(big_sc, anim_on, 0.20 + nf * 0.55, 0.35, 2);
+            if (anim_on != 0) {
+                athre_big_set_wave_phase(big_sc, _demo_wrap_2pi(t * 2.2));
+            }
+        }
+        athre_big_set_rot(big_sc, rot0, rot1);
         athre_big_build_bvh(big_sc);
         store64(meta + 0, 0x41424947);
         store32(meta + 8, n_parts);
         store32(meta + 12, noise_lvl);
+        store32(meta + 32, anim_on);
         store64(meta + 16, tick_m);
         store64(meta + 24, tick_m);
     } else if (anim_on != 0 && tick_m != load64(meta + 16)) {
-        // Live animated wave turbulence across parts + rotating 3D OBBs (O(N) Y-bounds refresh, ZERO BVH/EDT rebuild!)
-        let n_cur: int = load32(big_sc + 260);
-        let prim_base: int = athre_big_prim_base(big_sc);
-        let pext_base: int = athre_big_pext_base(big_sc);
-        store_f32(prim_base + 4, 2.35 + sin(t * 1.8) * 0.35);
-        let amp: float = 0.20 + nf * 0.55;
-        for (let i: int = 2; i < n_cur; i += 4) {
-            let p: int = prim_base + i * 16;
-            let px: float = load_f32(p + 0);
-            let pz: float = load_f32(p + 8);
-            let p3: float = load_f32(p + 12);
-            let min_y: float = (p3 < 0.0) ? load_f32(pext_base + i * 16) : p3;
-            let wy: float = min_y + (sin(t * 2.2 + px * 0.45 + pz * 0.35) + 1.0) * amp;
-            store_f32(p + 4, wy);
+        let rot0: float = _demo_wrap_2pi(t * 0.95);
+        let rot1: float = 0.0 - _demo_wrap_2pi(t * 1.35);
+        if (n_parts > 8192) {
+            // O(1) GPU-driven analytical wave turbulence (zero per-part CPU loop, zero BVH rebuild!)
+            athre_big_set_wave_phase(big_sc, _demo_wrap_2pi(t * 2.2));
+            athre_big_set_rot(big_sc, rot0, rot1);
+        } else {
+            // Live animated wave turbulence across parts + rotating 3D OBBs (O(N) Y-bounds refresh, ZERO BVH/EDT rebuild!)
+            let n_cur: int = load32(big_sc + 260);
+            let prim_base: int = athre_big_prim_base(big_sc);
+            let pext_base: int = athre_big_pext_base(big_sc);
+            store_f32(prim_base + 4, 2.35 + sin(t * 1.8) * 0.35);
+            let amp: float = 0.20 + nf * 0.55;
+            for (let i: int = 2; i < n_cur; i += 4) {
+                let p: int = prim_base + i * 16;
+                let px: float = load_f32(p + 0);
+                let pz: float = load_f32(p + 8);
+                let p3: float = load_f32(p + 12);
+                let min_y: float = (p3 < 0.0) ? load_f32(pext_base + i * 16) : p3;
+                let wy: float = min_y + (sin(t * 2.2 + px * 0.45 + pz * 0.35) + 1.0) * amp;
+                store_f32(p + 4, wy);
+            }
+            athre_big_set_rot(big_sc, rot0, rot1);
+            athre_big_update_y_bounds(big_sc);
         }
-        athre_big_set_rot(big_sc, t * 0.95, 0.0 - t * 1.35);
-        athre_big_update_y_bounds(big_sc);
         store64(meta + 16, tick_m);
         store64(meta + 24, tick_m);
     } else if (tick_m != load64(meta + 24)) {
         // O(1) zero-BVH-rebuild live 3D OBB rotation + 0.3ms rotating sun shadow refresh!
-        athre_big_set_rot(big_sc, t * 0.95, 0.0 - t * 1.35);
+        let rot0: float = _demo_wrap_2pi(t * 0.95);
+        let rot1: float = 0.0 - _demo_wrap_2pi(t * 1.35);
+        athre_big_set_rot(big_sc, rot0, rot1);
         store64(meta + 24, tick_m);
     }
 
     // Orbiting luminous cyan point light (O(1) uniform update, zero BVH rebuild!)
     let pl_r: float = field_r * 0.48;
-    athre_big_set_point_light(big_sc, sin(t * 1.15) * pl_r, 3.6 + cos(t * 1.45) * 1.1, cos(t * 1.15) * pl_r,
+    let pl_ang: float = _demo_wrap_2pi(t * 1.15);
+    let pl_bob: float = _demo_wrap_2pi(t * 1.45);
+    athre_big_set_point_light(big_sc, sin(pl_ang) * pl_r, 3.6 + cos(pl_bob) * 1.1, cos(pl_ang) * pl_r,
                               0.18, 0.78, 1.0, 14.0);
-    athre_big_set_time(big_sc, t);
+    let t_k: int = to_int(t * 0.01);
+    athre_big_set_time(big_sc, t - (t_k * 1.0) * 100.0);
 
     let cm_free: int = cam_mode & 1;
     if (cm_free == 1) {
@@ -728,11 +758,13 @@ fn _build_athre_big_scene(big_sc: int, cfg: int, tick_m: int,
         let fz: float = cos(yaw) * cp;
         athre_big_set_camera(big_sc, ex, ey, ez, ex + fx, ey + fy, ez + fz, 54.0, aspect);
     } else {
-        let orb_r: float = (n_parts <= 256) ? 13.0 : ((n_parts <= 1024) ? 18.0 : ((n_parts <= 2048) ? 22.0 : ((n_parts <= 4000) ? 26.0 : 31.0)));
-        let orb_y: float = (n_parts <= 256) ? 4.4  : ((n_parts <= 1024) ? 5.8  : ((n_parts <= 2048) ? 7.0  : ((n_parts <= 4000) ? 8.4  : 10.2)));
-        let cam_x: float = sin(t * 0.36) * orb_r;
-        let cam_z: float = cos(t * 0.36) * orb_r;
-        let cam_y: float = orb_y + sin(t * 0.28) * 1.6;
+        let orb_r: float = (n_parts <= 256) ? 13.0 : ((n_parts <= 1024) ? 18.0 : ((n_parts <= 2048) ? 22.0 : ((n_parts <= 4000) ? 26.0 : ((n_parts <= 8192) ? 31.0 : ((n_parts <= 16384) ? 42.0 : 66.0)))));
+        let orb_y: float = (n_parts <= 256) ? 4.4  : ((n_parts <= 1024) ? 5.8  : ((n_parts <= 2048) ? 7.0  : ((n_parts <= 4000) ? 8.4  : ((n_parts <= 8192) ? 10.2 : ((n_parts <= 16384) ? 13.5 : 20.0)))));
+        let oa: float = _demo_wrap_2pi(t * 0.36);
+        let ob: float = _demo_wrap_2pi(t * 0.28);
+        let cam_x: float = sin(oa) * orb_r;
+        let cam_z: float = cos(oa) * orb_r;
+        let cam_y: float = orb_y + sin(ob) * 1.6;
         athre_big_set_camera(big_sc, cam_x, cam_y, cam_z, 0.0, 1.6, 0.0, 54.0, aspect);
     }
 }
@@ -744,9 +776,9 @@ fn render_wath_frame(cfg: int, tick_m: int, ex_mm: int, ey_mm: int, ez_mm: int, 
     let res_mode: int  = (cfg >>> 4) & 7;
     let use_gpu: int   = (cfg >>> 7) & 1;
     let cam_mode: int  = (cfg >>> 8) & 15;
-    let parts_cnt: int = (cfg >>> 16) & 32767;
+    let parts_cnt: int = (cfg >>> 16) & 65535;
     let sc: int = heap_base() + 1048576; // 1 KiB Smart I/O scene block at 1 MiB
-    let big_sc: int = heap_base() + 2621440; // 1.1 MiB Big-Scene Engine buffer (up to 8,192 parts) at 2.5 MiB
+    let big_sc: int = heap_base() + 2621440; // Big-Scene Engine buffer (up to 65,535 parts) at 2.5 MiB
     let tick_i: int = tick_m / 1000;
     if (use_gpu == 1) {
         let gw: int = (res_mode == 3) ? 3840 : ((res_mode == 2) ? 1920 : ((res_mode == 1) ? 1280 : 320));

@@ -16,7 +16,9 @@ const frames = [];
 const waitForWarmup = new URLSearchParams(location.search).has('warm');
 let started = 0;
 let programs;
+let phase = '8k';
 let reentering = false;
+let frame50k = null;
 const sample = document.createElement('canvas');
 sample.width = 160;
 sample.height = 90;
@@ -28,9 +30,19 @@ function finish(message) {
   result.textContent = message;
   setTimeout(() => app.unmount(), 0);
 }
+function sampleColors(cvGl) {
+  ctx.drawImage(cvGl, 0, 0, sample.width, sample.height);
+  const pixels = ctx.getImageData(0, 0, sample.width, sample.height).data;
+  const colors = new Set();
+  for (let i = 0; i < pixels.length; i += 4)
+    colors.add((pixels[i] << 16) | (pixels[i+1] << 8) | pixels[i+2]);
+  if (colors.size < 500) throw Error('Missing scene detail (' + colors.size + ' colors)');
+  return pixels;
+}
 app.invokeFrame = (args, stage) => {
   try {
-    if ((args[1] >>> 16) === 15) {
+    const nParts = args[1] >>> 16;
+    if (nParts === 15) {
       invoke(args, stage);
       if (stage.lastBackend !== 'athre-gpu') throw Error('Initial 15-part frame failed');
       if (stage.retainedVbo || stage.visFbo || stage.sunFbo || stage.gbufRing.some(Boolean))
@@ -40,47 +52,91 @@ app.invokeFrame = (args, stage) => {
         if (performance.now() - started > 10000) throw Error('Idle shader preparation timed out');
         return;
       }
+      if (phase === '50k_leave_15') {
+        phase = '50k_1080_reenter';
+        select('parts', 50000);
+        return;
+      }
       select('parts', 8000);
       return;
     }
-    // Keep the camera and lights fixed across rebuilds so medium can be replayed.
-    if ((args[1] >>> 16) !== 8000 || ((args[1] >>> 12) & 7) !== pending[0])
-      throw Error('Unexpected frame configuration');
-    args[2] = 1000;
-    invoke(args, stage);
-    if (stage.lastBackend !== 'athre-gpu' || stage.cvGl.width !== 1920 ||
-        stage.cvGl.height !== 1080 || stage.gl.getError() !== stage.gl.NO_ERROR)
-      throw Error('Expected a 1080p WebGL2 frame');
-    if (!stage.retainedReady || !stage.retainedVbo || !stage.gbufRing.every(Boolean))
-      throw Error('Large scene did not upload textures and retained instances');
-    if (!programs) programs = new Map(stage.glPrograms);
-    for (const [pc, entry] of programs)
-      if (stage.glPrograms.get(pc) !== entry) throw Error('Shader program was replaced');
-    ctx.drawImage(stage.cvGl, 0, 0, sample.width, sample.height);
-    const pixels = ctx.getImageData(0, 0, sample.width, sample.height).data;
-    const colors = new Set();
-    for (let i = 0; i < pixels.length; i += 4)
-      colors.add((pixels[i] << 16) | (pixels[i+1] << 8) | pixels[i+2]);
-    if (colors.size < 500) throw Error('Missing scene detail');
-    if (reentering) {
-      if (!frames[0].every((v, j) => v === pixels[j])) throw Error('Large scene changed after re-entry');
-      finish('PASS: 8000 parts at 1080p, all noise settings, deterministic replay and 8000 → 15 → 8000');
+    if (phase === '8k') {
+      // Keep the camera and lights fixed across rebuilds so medium can be replayed.
+      if (nParts !== 8000 || ((args[1] >>> 12) & 7) !== pending[0])
+        throw Error('Unexpected 8k frame configuration');
+      args[2] = 1000;
+      invoke(args, stage);
+      if (stage.lastBackend !== 'athre-gpu' || stage.cvGl.width !== 1920 ||
+          stage.cvGl.height !== 1080 || stage.gl.getError() !== stage.gl.NO_ERROR)
+        throw Error('Expected a 1080p WebGL2 frame');
+      if (!stage.retainedReady || !stage.retainedVbo || !stage.gbufRing.every(Boolean))
+        throw Error('Large scene did not upload textures and retained instances');
+      if (!programs) programs = new Map(stage.glPrograms);
+      for (const [pc, entry] of programs)
+        if (stage.glPrograms.get(pc) !== entry) throw Error('Shader program was replaced');
+      const pixels = sampleColors(stage.cvGl);
+      if (reentering) {
+        if (!frames[0].every((v, j) => v === pixels[j])) throw Error('Large scene changed after re-entry');
+        phase = '50k_1080_1';
+        select('parts', 50000);
+        return;
+      }
+      frames.push(pixels);
+      pending.shift();
+      if (pending.length) {
+        select('noise', pending[0]);
+      } else {
+        for (const i of [1, 2]) {
+          if (!frames[0].some((v, j) => Math.abs(v - frames[i][j]) > 8))
+            throw Error('Noise setting had no visible effect');
+        }
+        if (!frames[0].every((v, j) => v === frames[3][j])) throw Error('Medium replay changed');
+        reentering = true;
+        pending.push(1);
+        select('parts', 15);
+      }
       return;
     }
-    frames.push(pixels);
-    pending.shift();
-    if (pending.length) {
-      select('noise', pending[0]);
-    } else {
-      for (const i of [1, 2]) {
-        if (!frames[0].some((v, j) => Math.abs(v - frames[i][j]) > 8))
-          throw Error('Noise setting had no visible effect');
-      }
-      if (!frames[0].every((v, j) => v === frames[3][j])) throw Error('Medium replay changed');
-      reentering = true;
-      pending.push(1);
-      select('parts', 15);
+    if (nParts !== 50000) throw Error('Unexpected 50k part count: ' + nParts);
+    args[2] = 1000;
+    invoke(args, stage);
+    if (stage.lastBackend !== 'athre-gpu' || stage.gl.getError() !== stage.gl.NO_ERROR)
+      throw Error('Expected clean WebGL2 frame at 50000 parts');
+    if (!stage.gbufRing.every(Boolean)) throw Error('50k scene missing gbufRing');
+    if (!stage.glProgramsGpuInst || stage.glProgramsGpuInst.size < 2)
+      throw Error('50k scene did not use zero-VBO GPU-driven instancing');
+    if (phase === '50k_1080_1') {
+      if (stage.cvGl.width !== 1920 || stage.cvGl.height !== 1080)
+        throw Error('Expected 1920x1080 for 50k pass 1');
+      frame50k = sampleColors(stage.cvGl);
+      phase = '50k_4k';
+      select('res', 3);
+      return;
     }
+    if (phase === '50k_4k') {
+      const resMode = (args[1] >>> 4) & 7;
+      if (resMode !== 3) throw Error('Expected res=3 for 50k 4K');
+      if (stage.maxDim >= 3840) {
+        if (stage.cvGl.width !== 3840 || stage.cvGl.height !== 2160)
+          throw Error('Expected 3840x2160 for 50k 4K, got ' + stage.cvGl.width + 'x' + stage.cvGl.height);
+      } else if (stage.cvGl.width < 1920 || stage.cvGl.height < 1080) {
+        throw Error('Expected high-res fallback for 50k 4K');
+      }
+      sampleColors(stage.cvGl);
+      phase = '50k_leave_15';
+      select('res', 2);
+      select('parts', 15);
+      return;
+    }
+    if (phase === '50k_1080_reenter') {
+      if (stage.cvGl.width !== 1920 || stage.cvGl.height !== 1080)
+        throw Error('Expected 1920x1080 on 50k re-entry');
+      const pixels = sampleColors(stage.cvGl);
+      if (!frame50k.every((v, j) => v === pixels[j])) throw Error('50k scene changed after re-entry');
+      finish('PASS: 8000 parts replay + 50000 parts at 1080p & 4K UHD + 50000 -> 15 -> 50000');
+      return;
+    }
+    throw Error('Invalid phase ' + phase);
   } catch (err) {
     finish('FAIL: ' + err.message);
   }

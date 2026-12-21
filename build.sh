@@ -15,7 +15,7 @@ fi
 
 echo "=== Compiling src/site.ath -> site.wath (WebAtherium binary module) ==="
 cd "$SCRIPT_DIR"
-"$ATH_BIN" wath --lib "$ATH_DIR/lib" --lib src --mem 6MiB src/site.ath -o site.wath
+"$ATH_BIN" wath --lib "$ATH_DIR/lib" --lib src --mem 24MiB src/site.ath -o site.wath
 STAMP="$(cat site.wath wath_runtime.js | sha256sum | cut -c1-12)"
 python3 - "$STAMP" index.html libraries.html license.html <<'PYTHON'
 import re, sys

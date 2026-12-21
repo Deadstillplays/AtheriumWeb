@@ -1,6 +1,6 @@
 # AtheriumWeb — Powered 100% by WebAtherium (`.wath`)
 
-Official website for the **Atherium** programming language (`v0.34.0`), **AtheriumExtra**, and **Atherium Studio** — compiled directly from pure Atherium source code (`src/site.ath`) into a CRC32-verified WebAtherium binary module (**`site.wath`**) running live in the browser via WebAssembly SIMD128 and compiler-emitted `.athbin` → GLSL ES 3.00 GPU shaders (`WATH_SEC_GPU`).
+Official website for the **Atherium** programming language (`v0.35.0`), **AtheriumExtra**, and **Atherium Studio** — compiled directly from pure Atherium source code (`src/site.ath`) into a CRC32-verified WebAtherium binary module (**`site.wath`**) running live in the browser via WebAssembly SIMD128 and compiler-emitted `.athbin` → GLSL ES 3.00 GPU shaders (`WATH_SEC_GPU`).
 
 > **Zero Hosted Downloads:** AtheriumWeb contains **no** downloadable binaries, libraries, plugins, themes, or zip archives. Every link points cleanly to its external GitHub repository (`Deadstillplays/Atherium`, `Deadstillplays/AtheriumExtra`, `Deadstillplays/AtheriumStudio`).
 
@@ -20,4 +20,4 @@ Official website for the **Atherium** programming language (`v0.34.0`), **Atheri
 
 Serve this directory with `python3 -m http.server 8000` and open [the frame regression](http://localhost:8000/tests/renderer.html) in a WebGL2 browser. It compares two 15-part GPU frames against the CPU renderer and reports the mean RGB error.
 
-[The large-scene regression](http://localhost:8000/tests/large-renderer.html) switches from 15 to 8,000 parts at 1080p, exercises all three noise settings, and checks that returning to medium reproduces the same sampled pixels, including after a round trip through 15 parts. [Run with idle warmup](http://localhost:8000/tests/large-renderer.html?warm) to check shader preparation before switching, on browsers with parallel shader compilation and idle callbacks.
+[The large-scene regression](http://localhost:8000/tests/large-renderer.html) switches from 15 to 8,000 parts at 1080p, exercises all three noise settings and deterministic replay, then scales to 50,000 parts at 1080p and native 4K UHD (using zero-VBO GPU-driven instancing and 16-bit VisBuf IDs), including round-trip resource cleanup back through 15 parts. [Run with idle warmup](http://localhost:8000/tests/large-renderer.html?warm) to check shader preparation before switching, on browsers with parallel shader compilation and idle callbacks.

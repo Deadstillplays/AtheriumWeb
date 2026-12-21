@@ -23,6 +23,115 @@ export function wathCrc32(bytes) {
   return (~crc) >>> 0;
 }
 
+const _PH_BUF = new ArrayBuffer(8);
+const _PH_F64 = new Float64Array(_PH_BUF);
+const _PH_U64 = new BigUint64Array(_PH_BUF);
+const _PH_M64 = 0xFFFFFFFFFFFFFFFFn;
+const _PH_SBIT = 0x8000000000000000n;
+const _PH_TAB = [
+  0xA2F9836E4E441529n, 0xFC2757D1F534DDC0n, 0xDB6295993C439041n,
+  0xFE5163ABDEBBC561n, 0xB7246E3A424DD2E0n, 0x06492EEA09D1921Cn,
+  0xFE1DEB1CB129A73En, 0xE88235F52EBB4484n, 0xE99C7026B45F7E41n,
+  0x3991D639835339F4n, 0x9C845F8BBDF9283Bn, 0x1FF897FFDE05980Fn,
+  0xEF2F118B5A0A6D1Fn, 0x6D367ECF27CB09B7n, 0x4F463F669E5FEA2Dn,
+  0x7527BAC7EBE5F17Bn, 0x3D0739F78A5292EAn, 0x6BFB5FB11F8D5D08n,
+  0x56033046FC7B6BABn
+];
+function _phF2U(d) { _PH_F64[0] = d; return _PH_U64[0]; }
+function _phU2F(u) { _PH_U64[0] = u; return _PH_F64[0]; }
+function _phTrig(x, wantCos) {
+  const ux = _phF2U(x);
+  const neg = (ux >> 63n) !== 0n;
+  const ax = ux & 0x7FFFFFFFFFFFFFFFn;
+  if (ax < 0x3E40000000000000n) return wantCos ? 1.0 : x;
+  const expBits = Number(ax >> 52n);
+  if (expBits === 0x7FF) return _phU2F(0x7FF8000000000000n);
+  const mant = (ax & 0x000FFFFFFFFFFFFFn) | 0x0010000000000000n;
+  const e = expBits - 1075;
+  const start = e > 2 ? e - 2 : 0;
+  const wi = start >> 6, bi = start & 63;
+  const cw0 = bi === 0 ? (wi < 19 ? _PH_TAB[wi] : 0n) : ((((wi < 19 ? _PH_TAB[wi] : 0n) << BigInt(bi)) & _PH_M64) | ((wi + 1 < 19 ? _PH_TAB[wi + 1] : 0n) >> BigInt(64 - bi)));
+  const cw1 = bi === 0 ? (wi + 1 < 19 ? _PH_TAB[wi + 1] : 0n) : ((((wi + 1 < 19 ? _PH_TAB[wi + 1] : 0n) << BigInt(bi)) & _PH_M64) | ((wi + 2 < 19 ? _PH_TAB[wi + 2] : 0n) >> BigInt(64 - bi)));
+  const cw2 = bi === 0 ? (wi + 2 < 19 ? _PH_TAB[wi + 2] : 0n) : ((((wi + 2 < 19 ? _PH_TAB[wi + 2] : 0n) << BigInt(bi)) & _PH_M64) | ((wi + 3 < 19 ? _PH_TAB[wi + 3] : 0n) >> BigInt(64 - bi)));
+  const m0 = mant * cw0, m1 = mant * cw1, m2 = mant * cw2;
+  const h0 = m0 >> 64n, l0 = m0 & _PH_M64;
+  const h1 = m1 >> 64n, l1 = m1 & _PH_M64;
+  const h2 = m2 >> 64n, l2 = m2 & _PH_M64;
+  const p3 = l2;
+  const p2 = (l1 + h2) & _PH_M64;
+  const carry = p2 < l1 ? 1n : 0n;
+  let p1 = (l0 + h1) & _PH_M64;
+  const c1a = p1 < l0 ? 1n : 0n;
+  p1 = (p1 + carry) & _PH_M64;
+  const c1b = p1 < carry ? 1n : 0n;
+  const p0 = (h0 + c1a + c1b) & _PH_M64;
+  const sh = e - start;
+  let qBits, f0, f1;
+  if (sh > 0) {
+    const s = BigInt(sh), rs = BigInt(64 - sh);
+    qBits = ((p0 << s) | (p1 >> rs)) & _PH_M64;
+    f0 = ((p1 << s) | (p2 >> rs)) & _PH_M64;
+    f1 = ((p2 << s) | (p3 >> rs)) & _PH_M64;
+  } else if (sh === 0) {
+    qBits = p0; f0 = p1; f1 = p2;
+  } else {
+    const r = BigInt(-sh), ls = BigInt(64 + sh);
+    qBits = p0 >> r;
+    f0 = ((p0 << ls) | (p1 >> r)) & _PH_M64;
+    f1 = ((p1 << ls) | (p2 >> r)) & _PH_M64;
+  }
+  let q = Number(qBits & 3n);
+  let fneg = false;
+  if ((f0 >> 63n) !== 0n) {
+    q = (q + 1) & 3;
+    fneg = true;
+    f1 = (~f1 + 1n) & _PH_M64;
+    f0 = (~f0 + (f1 === 0n ? 1n : 0n)) & _PH_M64;
+  }
+  let r_hi = 0.0, r_lo = 0.0;
+  if (f0 !== 0n || f1 !== 0n) {
+    let lz = 0;
+    if (f0 === 0n) { lz = 64; f0 = f1; f1 = 0n; }
+    while ((f0 >> 63n) === 0n) {
+      f0 = ((f0 << 1n) | (f1 >> 63n)) & _PH_M64;
+      f1 = (f1 << 1n) & _PH_M64;
+      lz++;
+    }
+    const hi53 = Number(f0 >> 11n);
+    const lo53 = Number(((f0 & 0x7FFn) << 42n) | (f1 >> 22n));
+    const scale_hi = _phU2F(BigInt(1023 - (lz + 53)) << 52n);
+    const scale_lo = _phU2F(BigInt(1023 - (lz + 106)) << 52n);
+    let y_hi = hi53 * scale_hi;
+    let y_lo = lo53 * scale_lo;
+    if (fneg) { y_hi = _phU2F(_phF2U(y_hi) ^ _PH_SBIT); y_lo = _phU2F(_phF2U(y_lo) ^ _PH_SBIT); }
+    const pio2_hi = _phU2F(0x3FF921FB54442D18n), pio2_lo = _phU2F(0x3C91A62633145C07n);
+    const split = _phU2F(0x41A0000002000000n);
+    const p_hi = y_hi * pio2_hi;
+    const ty = split * y_hi, yh = ty - (ty - y_hi), yl = y_hi - yh;
+    const tp = split * pio2_hi, ph = tp - (tp - pio2_hi), pl = pio2_hi - ph;
+    const p_err = ((yh * ph - p_hi) + yh * pl + yl * ph) + yl * pl;
+    const r_lo_raw = p_err + y_hi * pio2_lo + y_lo * pio2_hi;
+    r_hi = p_hi + r_lo_raw;
+    r_lo = (p_hi - r_hi) + r_lo_raw;
+  }
+  const z = r_hi * r_hi, w = z * z;
+  const ps = -1.66666666666666657415e-01 + z * (8.33333333333094801980e-03 + z * (-1.98412698367585741510e-04 + z * (2.75573161025524405600e-06 + z * (-2.50511318450036243680e-08 + z * 1.59181292948666078550e-10))));
+  const sbase = r_hi + ((z * r_hi) * ps + r_lo * (1.0 - 0.5 * z));
+  const pc = 4.16666666666666643537e-02 + z * (-1.38888888888873981560e-03 + z * (2.48015872987656895780e-05 + z * (-2.75573172717297932590e-07 + z * (2.08761462684031995640e-09 + z * -1.13826324255217168880e-11))));
+  const hz = 0.5 * z, qx = 1.0 - hz, err = (1.0 - qx) - hz;
+  const cbase = qx + ((w * pc - r_hi * r_lo) + err);
+  if (wantCos) {
+    const qc = (q + 1) & 3;
+    let cv = (qc & 1) ? cbase : sbase;
+    if (qc & 2) cv = _phU2F(_phF2U(cv) ^ _PH_SBIT);
+    return cv;
+  }
+  let sv = (q & 1) ? cbase : sbase;
+  if (q & 2) sv = _phU2F(_phF2U(sv) ^ _PH_SBIT);
+  if (neg) sv = _phU2F(_phF2U(sv) ^ _PH_SBIT);
+  return sv;
+}
+
 export function parseWath(buffer) {
   const u8 = ArrayBuffer.isView(buffer)
     ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
@@ -141,6 +250,126 @@ function finishGpuProgram(gl, {prog, isTiled}) {
 
 function compileGpuProgram(gl, rawSrc) {
   return finishGpuProgram(gl, linkGpuProgram(gl, rawSrc));
+}
+
+function linkGpuProgramInstanced(gl, rawSrc, isSun) {
+  if (!rawSrc.startsWith('//WATH_VS_TILED\n')) return null;
+  const idx = rawSrc.indexOf('\n//WATH_FS\n');
+  if (idx <= 0) return null;
+  let vsSrc = rawSrc.slice(16, idx);
+  const fsSrc = rawSrc.slice(idx + 11);
+  vsSrc = vsSrc
+    .replace('layout(location=0) in vec4 a_rect;\n', '')
+    .replace('layout(location=1) in uvec2 a_mask;\n', '');
+  const projGlsl = isSun ? `
+vec3 _sc = u_io[12].xyz;
+vec3 _su = u_io[10].xyz;
+vec3 _sv = u_io[11].xyz;
+float _i2w = u_io[11].w;
+vec3 _rel = vec3(_cx, _cy, _cz) - _sc;
+float _hu = abs(dot(_ex, _su)) + abs(dot(_ey, _su)) + abs(dot(_ez, _su));
+float _hv = abs(dot(_ex, _sv)) + abs(dot(_ey, _sv)) + abs(dot(_ez, _sv));
+float _uc = dot(_rel, _su) * _i2w + 0.5;
+float _vc = dot(_rel, _sv) * _i2w + 0.5;
+float _pad = 2.0 / float(u_w);
+float _uh = _hu * _i2w + _pad;
+float _vh = _hv * _i2w + _pad;
+float _nx0 = (_uc - _uh) * 2.0 - 1.0, _nx1 = (_uc + _uh) * 2.0 - 1.0;
+float _ny0 = (_vc - _vh) * 2.0 - 1.0, _ny1 = (_vc + _vh) * 2.0 - 1.0;
+if (_nx1 < -1.0 || _nx0 > 1.0 || _ny1 < -1.0 || _ny0 > 1.0) {
+  gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+  return;
+}
+vec4 a_rect = clamp(vec4(_nx0, _ny0, _nx1, _ny1), vec4(-1.0), vec4(1.0));
+` : `
+vec3 _rel = vec3(_cx, _cy, _cz) - u_io[0].xyz;
+vec3 _fwd = u_io[3].xyz;
+float _zc0 = dot(_rel, _fwd);
+float _hz_fwd = abs(dot(_ex, _fwd)) + abs(dot(_ey, _fwd)) + abs(dot(_ez, _fwd));
+if (_zc0 + _hz_fwd <= 0.002 || _zc0 - _hz_fwd >= 180.0) {
+  gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+  return;
+}
+vec4 a_rect = vec4(-1.0, -1.0, 1.0, 1.0);
+if (_zc0 - _hz_fwd > 0.02) {
+  vec3 _ru = u_io[17].xyz; float _irs = u_io[17].w;
+  vec3 _uu = u_io[18].xyz; float _ith = u_io[18].w;
+  float _mnx = 1e9, _mxx = -1e9, _mny = 1e9, _mxy = -1e9;
+  for (int _ci = 0; _ci < 8; _ci++) {
+    float _sx = ((_ci & 1) != 0) ? 1.0 : -1.0;
+    float _sy = ((_ci & 2) != 0) ? 1.0 : -1.0;
+    float _sz = ((_ci & 4) != 0) ? 1.0 : -1.0;
+    vec3 _cp = _rel + _ex * _sx + _ey * _sy + _ez * _sz;
+    float _czc = dot(_cp, _fwd);
+    float _nx = (dot(_cp, _ru) * _irs) / _czc;
+    float _ny = (dot(_cp, _uu) * _ith) / _czc;
+    _mnx = min(_mnx, _nx); _mxx = max(_mxx, _nx);
+    _mny = min(_mny, _ny); _mxy = max(_mxy, _ny);
+  }
+  float _pxp = 3.0 / float(u_w);
+  float _pyp = 3.0 / float(u_h);
+  _mnx -= _pxp; _mxx += _pxp; _mny -= _pyp; _mxy += _pyp;
+  if (_mxx < -1.0 || _mnx > 1.0 || _mxy < -1.0 || _mny > 1.0) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+  a_rect = clamp(vec4(_mnx, _mny, _mxx, _mxy), vec4(-1.0), vec4(1.0));
+}
+`;
+  const prelude = `void main() {
+int _inst_id = u_arg0 + gl_InstanceID;
+uvec2 a_mask = uvec2(uint(_inst_id), 0u);
+int _po = floatBitsToInt(u_io[30].y);
+int _pe = floatBitsToInt(u_io[30].z);
+int _pv4 = ((_po != 0 ? _po : 263168) - 1024 + (_inst_id << 4)) >> 4;
+int _pev4 = ((_pe != 0 ? _pe : 394240) - 1024 + (_inst_id << 4)) >> 4;
+uvec4 _gp = _gb_v(_pv4);
+uvec4 _gpe = _gb_v(_pev4);
+float _cx = uintBitsToFloat(_gp.x);
+float _cy = uintBitsToFloat(_gp.y);
+float _cz = uintBitsToFloat(_gp.z);
+float _p3 = uintBitsToFloat(_gp.w);
+float _p4 = uintBitsToFloat(_gpe.x);
+float _p5 = uintBitsToFloat(_gpe.y);
+int _afl = floatBitsToInt(u_io[31].w);
+if ((_afl & 1) != 0 && _inst_id >= floatBitsToInt(u_io[32].z)) {
+  _cy += u_io[32].y * sin(u_io[32].x + (_cx + _cz) * u_io[32].w);
+}
+float _hx = _p3, _hy = _p3, _hz = _p3;
+float _ca = 1.0, _sa = 0.0;
+if (_p3 < 0.0) {
+  _hx = -_p3; _hy = _p4; _hz = _p5;
+  int _rid = int((_gpe.z >> 24u) & 3u);
+  if (_rid == 1) { _ca = u_io[21].x; _sa = u_io[21].y; }
+  else if (_rid == 2) { _ca = u_io[21].z; _sa = u_io[21].w; }
+  else if (_rid == 3) { _ca = u_io[22].x; _sa = u_io[22].y; }
+}
+vec3 _ex = vec3(_ca * _hx, 0.0, _sa * _hx);
+vec3 _ey = vec3(0.0, _hy, 0.0);
+vec3 _ez = vec3(-_sa * _hz, 0.0, _ca * _hz);
+${projGlsl}
+`;
+  let declInject = '';
+  if (!vsSrc.includes('uniform highp usampler2D u_gbuf;')) {
+    declInject += 'uniform highp usampler2D u_gbuf;\nuvec4 _gb_v(int v4){return texelFetch(u_gbuf,ivec2(v4&1023,v4>>10),0);}\n';
+  }
+  if (!vsSrc.includes('uniform vec4 u_io[64];')) {
+    declInject += 'uniform vec4 u_io[64];\n';
+  }
+  vsSrc = vsSrc.replace('void main() {\n', declInject + prelude);
+  const vs = gl.createShader(gl.VERTEX_SHADER);
+  gl.shaderSource(vs, vsSrc);
+  gl.compileShader(vs);
+  const fs = gl.createShader(gl.FRAGMENT_SHADER);
+  gl.shaderSource(fs, fsSrc);
+  gl.compileShader(fs);
+  const prog = gl.createProgram();
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  return finishGpuProgram(gl, { prog, isTiled: true });
 }
 
 export async function loadWath(urlOrBytes, opts = {}) {
@@ -355,8 +584,8 @@ export async function loadWath(urlOrBytes, opts = {}) {
       print_char: (c) => { const s = String.fromCharCode(c & 0xFF); if (onPrint) onPrint(s); else outChunks.push(s); },
       newline: () => { if (onPrint) onPrint('\n'); else outChunks.push('\n'); },
       time_ns: () => BigInt(Math.floor(performance.now() * 1e6)) - t0,
-      sin: Math.sin,
-      cos: Math.cos,
+      sin: (x) => _phTrig(x, 0),
+      cos: (x) => _phTrig(x, 1),
       sys: (id, r0 = 0n, r1 = 0n, r2 = 0n, r3 = 0n, r4 = 0n, r5 = 0n) => {
         syncMemViews();
         const u8 = memU8;
@@ -691,16 +920,30 @@ export async function loadWath(urlOrBytes, opts = {}) {
             h = Math.max(16, (Math.floor(h * sc) & ~1));
           }
           const tileBytes = count * 24;
-          const [tilesPtr] = safeRange(r3 & 0xFFFFFFFFn, BigInt(tileBytes));
+          const isGpuInst = (flags & 8) !== 0;
+          const tilesPtr = isGpuInst ? 0 : safeRange(r3 & 0xFFFFFFFFn, BigInt(tileBytes))[0];
+          const arg0Val = isGpuInst ? (Number(r3 & 0xFFFFFFFFn) >>> 0) : 0;
           if (ioPtr + 1024 > memBuf.byteLength || (ioPtr & 3) !== 0) return -1n;
           const fragSrc = mod.gpuShaders.get(fnPc);
           if (!fragSrc) return -1n;
           const gl = curStage.gl;
-          let entry = curStage.glPrograms.get(fnPc);
-          if (entry === undefined) {
-            entry = compileGpuProgram(gl, fragSrc);
-            curStage.glPrograms.set(fnPc, entry);
-            curStage.justCompiled = true;
+          let entry;
+          if (isGpuInst) {
+            if (!curStage.glProgramsGpuInst) curStage.glProgramsGpuInst = new Map();
+            const gkey = fnPc * 2 + (id === 0xAB ? 1 : 0);
+            entry = curStage.glProgramsGpuInst.get(gkey);
+            if (entry === undefined) {
+              entry = linkGpuProgramInstanced(gl, fragSrc, id === 0xAB);
+              curStage.glProgramsGpuInst.set(gkey, entry);
+              curStage.justCompiled = true;
+            }
+          } else {
+            entry = curStage.glPrograms.get(fnPc);
+            if (entry === undefined) {
+              entry = compileGpuProgram(gl, fragSrc);
+              curStage.glPrograms.set(fnPc, entry);
+              curStage.justCompiled = true;
+            }
           }
           if (!entry || !entry.isTiled) return -1n;
           if (id === 0xA7) {
@@ -731,7 +974,13 @@ export async function loadWath(urlOrBytes, opts = {}) {
             curStage.ioGen++;
             if (id === 0xA7 && curStage.invColor) gl.invalidateFramebuffer(gl.FRAMEBUFFER, curStage.invColor);
           }
-          if ((flags & 2) !== 0) {
+          if (isGpuInst) {
+            if (!curStage.emptyVao) curStage.emptyVao = gl.createVertexArray();
+            if (curStage.curVao !== curStage.emptyVao) {
+              gl.bindVertexArray(curStage.emptyVao);
+              curStage.curVao = curStage.emptyVao;
+            }
+          } else if ((flags & 2) !== 0) {
             // Allocate on the first retained draw, including after leaving a large scene.
             if (!curStage.retainedVbo) {
               curStage.retainedVao = gl.createVertexArray();
@@ -809,7 +1058,7 @@ export async function loadWath(urlOrBytes, opts = {}) {
           }
           if (entry.lastW !== w) { if (entry.uW) gl.uniform1i(entry.uW, w); entry.lastW = w; }
           if (entry.lastH !== h) { if (entry.uH) gl.uniform1i(entry.uH, h); entry.lastH = h; }
-          if (entry.uArg0 && entry.lastArg0 !== 0) { gl.uniform1i(entry.uArg0, 0); entry.lastArg0 = 0; }
+          if (entry.uArg0 && entry.lastArg0 !== arg0Val) { gl.uniform1i(entry.uArg0, arg0Val); entry.lastArg0 = arg0Val; }
           if (entry.uIo && entry.lastIoGen !== curStage.ioGen && ioPtr + 1024 <= memBuf.byteLength) {
             if (!curStage.ioView || curStage.ioBuf !== memBuf || curStage.ioPtr !== ioPtr) {
               curStage.ioBuf = memBuf;
@@ -1779,7 +2028,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     lowLatency: true, // Direct zero-copy WebGL2 Reflex + raw unadjusted Pointer Lock camera
     touchPad: isCoarsePointer,
     theme: (() => { try { return localStorage.getItem('ath_theme') || 'auto'; } catch (_) { return 'auto'; } })(),
-    hashInput: 'Atherium v0.34.0',
+    hashInput: 'Atherium v0.35.0',
   };
   applyTheme(state.theme);
 
@@ -1852,11 +2101,18 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
           activeStage.tileVaos = [];
         }
         if (activeStage.vao) gl.deleteVertexArray(activeStage.vao);
+        if (activeStage.emptyVao) { gl.deleteVertexArray(activeStage.emptyVao); activeStage.emptyVao = null; }
         for (const entry of activeStage.linking.values()) gl.deleteProgram(entry.prog);
         for (const e of activeStage.glPrograms.values()) {
           if (e && e.prog) gl.deleteProgram(e.prog);
         }
         activeStage.glPrograms.clear();
+        if (activeStage.glProgramsGpuInst) {
+          for (const e of activeStage.glProgramsGpuInst.values()) {
+            if (e && e.prog) gl.deleteProgram(e.prog);
+          }
+          activeStage.glProgramsGpuInst.clear();
+        }
         const lose = gl.getExtension('WEBGL_lose_context');
         if (lose) lose.loseContext();
       }
@@ -2010,7 +2266,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       timerExt, timerPool: [], timerRing: [{ q: null, frame: 0 }, { q: null, frame: 0 }], timerHead: 0, timerTail: 0, timerCount: 0, timerScheduled: false, frameSeq: 0,
       invColor: (isMobileTbdr && gl && typeof gl.invalidateFramebuffer === 'function') ? [gl.COLOR] : null,
       reflex: { syncs: [], realGpuMs: 0, hasRealTimer: false },
-      glPrograms: new Map(), curProg: null, linking: new Map(), bigProgramsReady: false,
+      glPrograms: new Map(), glProgramsGpuInst: new Map(), emptyVao: null, curProg: null, linking: new Map(), bigProgramsReady: false,
       parallelCompile: gl && gl.getExtension('KHR_parallel_shader_compile'), bigFences: [],
       ioBuf: null, ioPtr: -1, ioView: null,
       cpuMsSum: 0, dtBuf: new Float64Array(256), dtSort: new Float64Array(256), dtCount: 0, prevT: 0,
@@ -2061,8 +2317,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         const t = frameTick * 0.025;
         const np = Number(state.parts) || 15;
         if (np > 15) {
-          const orbR = np <= 256 ? 13.0 : (np <= 1024 ? 18.0 : (np <= 2048 ? 22.0 : (np <= 4000 ? 26.0 : 31.0)));
-          const orbY = np <= 256 ? 4.4  : (np <= 1024 ? 5.8  : (np <= 2048 ? 7.0  : (np <= 4000 ? 8.4  : 10.2)));
+          const orbR = np <= 256 ? 13.0 : (np <= 1024 ? 18.0 : (np <= 2048 ? 22.0 : (np <= 4000 ? 26.0 : (np <= 8192 ? 31.0 : (np <= 16384 ? 42.0 : 66.0)))));
+          const orbY = np <= 256 ? 4.4  : (np <= 1024 ? 5.8  : (np <= 2048 ? 7.0  : (np <= 4000 ? 8.4  : (np <= 8192 ? 10.2 : (np <= 16384 ? 13.5 : 20.0)))));
           cam.ex = Math.sin(t * 0.36) * orbR;
           cam.ey = orbY + Math.sin(t * 0.28) * 1.6;
           cam.ez = Math.cos(t * 0.36) * orbR;
@@ -2204,6 +2460,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         stage.timerCount = 0;
         stage.timerPool.length = 0;
         stage.glPrograms.clear();
+        if (stage.glProgramsGpuInst) stage.glProgramsGpuInst.clear();
         stage.linking.clear();
         stage.bigProgramsReady = false;
         stage.bigFences = [];
@@ -2218,6 +2475,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         stage.retainedReady = false;
         stage.retainedCount = 0;
         stage.curVao = null;
+        stage.emptyVao = null;
         stage.curArrayBuf = null;
         stage.tileOff = 0;
         stage.curTarget = 0;
@@ -2242,6 +2500,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         stage.curArrayBuf = null;
         stage.tileOff = 0;
         stage.glPrograms.clear();
+        if (stage.glProgramsGpuInst) stage.glProgramsGpuInst.clear();
         stage.curProg = null;
         stage.lastW = -1;
         stage.lastH = -1;
@@ -2629,8 +2888,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         cam.mode = 1;
         cam.spinT += dtSec;
         const np = Number(state.parts) || 15;
-        const baseR = np <= 15 ? 6.8 : (np <= 256 ? 9.5 : (np <= 1024 ? 13.0 : (np <= 2048 ? 16.0 : (np <= 4000 ? 19.0 : 23.0))));
-        const baseY = np <= 15 ? 2.4 : (np <= 256 ? 3.8 : (np <= 1024 ? 4.8  : (np <= 2048 ? 5.8  : (np <= 4000 ? 6.8  : 8.2))));
+        const baseR = np <= 15 ? 6.8 : (np <= 256 ? 9.5 : (np <= 1024 ? 13.0 : (np <= 2048 ? 16.0 : (np <= 4000 ? 19.0 : (np <= 8192 ? 23.0 : (np <= 16384 ? 32.0 : 50.0))))));
+        const baseY = np <= 15 ? 2.4 : (np <= 256 ? 3.8 : (np <= 1024 ? 4.8  : (np <= 2048 ? 5.8  : (np <= 4000 ? 6.8  : (np <= 8192 ? 8.2  : (np <= 16384 ? 11.2 : 16.5))))));
         const r = baseR * (0.72 + 0.24 * Math.sin(cam.spinT * 0.65));
         const orbA = cam.spinT * 0.55;
         cam.ex = Math.sin(orbA) * r;
@@ -2676,12 +2935,12 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       const activeTick = isPaused3d ? cam.frozenTick : frameTick;
       const tickMm = Math.round(activeTick * 1000);
       const cm = (cam.mode ? 1 : 0) | (cam.animate ? 2 : 0);
-      const cfg = ((Number(state.demo) | 0) & 15)
+      const cfg = (((Number(state.demo) | 0) & 15)
         | (((Number(state.res) | 0) & 7) << 4)
         | (((Number(state.backend) | 0) & 1) << 7)
         | ((cm & 15) << 8)
         | (((Number(state.noise) | 0) & 7) << 12)
-        | (((Number(state.parts) | 0) & 32767) << 16);
+        | (((Number(state.parts) | 0) & 65535) << 16)) >>> 0;
       let activeArgs;
       if (cam.mode) {
         frameArgsFly[1] = cfg;
