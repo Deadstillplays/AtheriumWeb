@@ -1079,7 +1079,13 @@ export async function loadWath(urlOrBytes, opts = {}) {
             const on = Number(r1) !== 0;
             try {
               if (on && curStage && (curStage.cvGl || curStage.cv2d)) {
-                (curStage.cvGl || curStage.cv2d).requestPointerLock();
+                const lockTarget = curStage.cvGl || curStage.cv2d;
+                try {
+                  const p = lockTarget.requestPointerLock({ unadjustedMovement: true });
+                  if (p && typeof p.catch === 'function') p.catch(() => { try { lockTarget.requestPointerLock(); } catch {} });
+                } catch {
+                  try { lockTarget.requestPointerLock(); } catch {}
+                }
               } else if (!on && typeof document !== 'undefined' && document.exitPointerLock) {
                 document.exitPointerLock();
               }
@@ -1757,7 +1763,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     lowLatency: true, // Direct zero-copy WebGL2 Reflex + raw unadjusted Pointer Lock camera
     touchPad: isCoarsePointer,
     theme: (() => { try { return localStorage.getItem('ath_theme') || 'auto'; } catch (_) { return 'auto'; } })(),
-    hashInput: 'Atherium v0.33.0',
+    hashInput: 'Atherium v0.34.0',
   };
   applyTheme(state.theme);
 
@@ -1769,6 +1775,31 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
   let frameTick = 0;
   let lastFpsT = performance.now();
   let fpsFrames = 0;
+
+  function releaseBigGpuResources(gl, st, includeFences) {
+    if (!gl || !st) return;
+    if (st.gbufRing) {
+      for (const t of st.gbufRing) if (t) gl.deleteTexture(t);
+      st.gbufRing = [null, null, null];
+    }
+    st.gbufRows = [0, 0, 0];
+    st.gbufIdx = 2;
+    if (st.visTex) { gl.deleteTexture(st.visTex); st.visTex = null; }
+    if (st.visDrb) { gl.deleteRenderbuffer(st.visDrb); st.visDrb = null; }
+    if (st.visFbo) { gl.deleteFramebuffer(st.visFbo); st.visFbo = null; }
+    st.visW = 0; st.visH = 0;
+    if (st.smapTex) { gl.deleteTexture(st.smapTex); st.smapTex = null; }
+    if (st.sunFbo) { gl.deleteFramebuffer(st.sunFbo); st.sunFbo = null; }
+    st.sunW = 0; st.sunH = 0;
+    if (st.retainedVbo) { gl.deleteBuffer(st.retainedVbo); st.retainedVbo = null; }
+    if (st.retainedVao) { gl.deleteVertexArray(st.retainedVao); st.retainedVao = null; }
+    st.retainedReady = false;
+    st.retainedCount = 0;
+    st.bigProgramsReady = false;
+    if (includeFences && st.bigFences && st.bigFences.length) {
+      while (st.bigFences.length) gl.deleteSync(st.bigFences.shift());
+    }
+  }
 
   function stopAnim() {
     if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
@@ -1792,15 +1823,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         if (activeStage.reflex && activeStage.reflex.syncs) {
           while (activeStage.reflex.syncs.length > 0) gl.deleteSync(activeStage.reflex.syncs.pop());
         }
-        if (activeStage.gbufRing) {
-          for (const t of activeStage.gbufRing) if (t) gl.deleteTexture(t);
-          activeStage.gbufRing = [null, null, null];
-        }
-        if (activeStage.visTex) gl.deleteTexture(activeStage.visTex);
-        if (activeStage.visDrb) gl.deleteRenderbuffer(activeStage.visDrb);
-        if (activeStage.visFbo) gl.deleteFramebuffer(activeStage.visFbo);
-        if (activeStage.smapTex) gl.deleteTexture(activeStage.smapTex);
-        if (activeStage.sunFbo) gl.deleteFramebuffer(activeStage.sunFbo);
+        releaseBigGpuResources(gl, activeStage, true);
         if (activeStage.tileVbos) {
           for (const b of activeStage.tileVbos) if (b) gl.deleteBuffer(b);
           activeStage.tileVbos = [];
@@ -1809,13 +1832,8 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
           for (const va of activeStage.tileVaos) if (va) gl.deleteVertexArray(va);
           activeStage.tileVaos = [];
         }
-        if (activeStage.retainedVbo) gl.deleteBuffer(activeStage.retainedVbo);
-        if (activeStage.retainedVao) gl.deleteVertexArray(activeStage.retainedVao);
         if (activeStage.vao) gl.deleteVertexArray(activeStage.vao);
         for (const entry of activeStage.linking.values()) gl.deleteProgram(entry.prog);
-        if (activeStage.bigFences && activeStage.bigFences.length) {
-          while (activeStage.bigFences.length) gl.deleteSync(activeStage.bigFences.shift());
-        }
         for (const e of activeStage.glPrograms.values()) {
           if (e && e.prog) gl.deleteProgram(e.prog);
         }
@@ -2528,11 +2546,15 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         g.beginQuery(ext.TIME_ELAPSED_EXT, q);
         app.invokeFrame(args, stage);
         g.endQuery(ext.TIME_ELAPSED_EXT);
-        const slot = stage.timerRing[stage.timerTail];
-        slot.q = q;
-        slot.frame = seq;
-        stage.timerTail = (stage.timerTail + 1) & 1;
-        stage.timerCount++;
+        if (stage.justCompiled) {
+          stage.timerPool.push(q);
+        } else {
+          const slot = stage.timerRing[stage.timerTail];
+          slot.q = q;
+          slot.frame = seq;
+          stage.timerTail = (stage.timerTail + 1) & 1;
+          stage.timerCount++;
+        }
       } else {
         app.invokeFrame(args, stage);
       }
@@ -2541,25 +2563,29 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     let lastRafT = 0;
 
     // Strictly monotonic, BeginMainFrame-aligned rAF loop:
-    // - Opaque alpha:false swapchain (zero 4K Viz alpha-blend overhead, zero FBO blur, zero time reversal)
+    // - alpha:true swapchain preserved for Intel/Mesa 4K DMA-BUF zero-copy scanout (shaders write a=1.0 opaque output)
     // - True Zero-Queue Reflex: sub-ms pointerrawupdate/getCoalescedEvents + unadjusted Pointer Lock,
-    //   atomic end-of-rAF swapchain commit (zero split gl.flush() or pre-draw GPU-IPC timer stalls!)
+    //   1-deep fence ring + gl.flush() when lowLatency is enabled, avoiding pre-draw GPU-IPC timer stalls.
     const step = (rafTs) => {
       rafId = 0;
       if ((cvGl && !cvGl.isConnected) && (cv2d && !cv2d.isConnected)) { stopAnim(); return; }
       if (!isActiveVisible()) return;
       const bigGpu = state.demo === '0' && Number(state.parts) > 15 && state.backend === '1' && stage.gl;
-      if (stage.bigFences && stage.bigFences.length >= 2) {
-        const oldest = stage.bigFences[0];
-        const status = stage.gl.clientWaitSync(oldest, 0, 0);
-        if (bigGpu && status === stage.gl.TIMEOUT_EXPIRED) {
-          rafId = requestAnimationFrame(step);
-          return;
+      const useReflex3D = Boolean(state.lowLatency && state.demo === '0' && state.backend === '1' && stage.gl && !stage.contextLost);
+      const maxInFlight = useReflex3D ? 1 : 2;
+      if (bigGpu) {
+        while (stage.bigFences && stage.bigFences.length >= maxInFlight) {
+          const oldest = stage.bigFences[0];
+          const status = stage.gl.clientWaitSync(oldest, 0, 0);
+          if (status === stage.gl.TIMEOUT_EXPIRED) {
+            rafId = requestAnimationFrame(step);
+            return;
+          }
+          stage.gl.deleteSync(oldest);
+          stage.bigFences.shift();
         }
-        stage.gl.deleteSync(oldest);
-        stage.bigFences.shift();
-      } else if (!bigGpu && stage.bigFences && stage.bigFences.length) {
-        while (stage.bigFences.length) stage.gl.deleteSync(stage.bigFences.shift());
+      } else if (stage.gl && (stage.visFbo || stage.sunFbo || stage.retainedVbo || (stage.gbufRing && stage.gbufRing.some(Boolean)) || (stage.bigFences && stage.bigFences.length))) {
+        releaseBigGpuResources(stage.gl, stage, true);
       }
       if (bigGpu && !stage.bigProgramsReady) {
         if (stage.parallelCompile) {
@@ -2622,7 +2648,6 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
       const isPaused3d = (state.demo === '0' && cam.mode === 1 && !cam.animate && !cam.spin);
       if (!isPaused3d) frameTick += dtSec * 60.0;
 
-      const useReflex3D = (state.lowLatency && state.demo === '0' && state.backend === '1' && stage.gl && !stage.contextLost);
       const rf = stage.reflex;
 
       stage.justCompiled = false;
@@ -2660,9 +2685,10 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
         app.invokeFrame(activeArgs, stage);
       }
 
-      // 2-deep fence ring across 3-slot gbufRing keeps CPU and GPU overlapped.
+      // 2-deep fence ring across 3-slot gbufRing keeps CPU and GPU overlapped (1-deep + flush under Reflex).
       if (bigGpu && stage.lastBackend === 'athre-gpu') {
         stage.bigFences.push(stage.gl.fenceSync(stage.gl.SYNC_GPU_COMMANDS_COMPLETE, 0));
+        if (useReflex3D) stage.gl.flush();
       }
       const now = performance.now();
       if (stage.justCompiled) {
