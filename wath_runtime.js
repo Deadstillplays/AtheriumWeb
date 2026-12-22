@@ -198,6 +198,10 @@ function linkGpuProgram(gl, rawSrc) {
       fsSrc = rawSrc.slice(idx + 11);
     }
   }
+  return linkGpuSources(gl, vsSrc, fsSrc, isTiled);
+}
+
+function linkGpuSources(gl, vsSrc, fsSrc, isTiled) {
   const vs = gl.createShader(gl.VERTEX_SHADER);
   gl.shaderSource(vs, vsSrc);
   gl.compileShader(vs);
@@ -306,14 +310,16 @@ if (_zc0 - _hz_fwd > 0.02) {
     _mnx = min(_mnx, _nx); _mxx = max(_mxx, _nx);
     _mny = min(_mny, _ny); _mxy = max(_mxy, _ny);
   }
-  float _pxp = 3.0 / float(u_w);
-  float _pyp = 3.0 / float(u_h);
-  _mnx -= _pxp; _mxx += _pxp; _mny -= _pyp; _mxy += _pyp;
-  if (_mxx < -1.0 || _mnx > 1.0 || _mxy < -1.0 || _mny > 1.0) {
+  // Round projected bounds outwards in pixel space, including odd viewports.
+  // Allow an extra 1/8 pixel for projection error.
+  vec2 _halfSize = 0.5 * vec2(u_w, u_h);
+  vec2 _lo = floor(vec2(_mnx, _mny) * _halfSize + _halfSize - 0.125) - _halfSize;
+  vec2 _hi = ceil(vec2(_mxx, _mxy) * _halfSize + _halfSize + 0.125) - _halfSize;
+  if (any(lessThan(_hi, -_halfSize)) || any(greaterThan(_lo, _halfSize))) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
   }
-  a_rect = clamp(vec4(_mnx, _mny, _mxx, _mxy), vec4(-1.0), vec4(1.0));
+  a_rect = clamp(vec4(_lo, _hi) / _halfSize.xyxy, vec4(-1.0), vec4(1.0));
 }
 `;
   const prelude = `void main() {
@@ -357,19 +363,7 @@ ${projGlsl}
     declInject += 'uniform vec4 u_io[64];\n';
   }
   vsSrc = vsSrc.replace('void main() {\n', declInject + prelude);
-  const vs = gl.createShader(gl.VERTEX_SHADER);
-  gl.shaderSource(vs, vsSrc);
-  gl.compileShader(vs);
-  const fs = gl.createShader(gl.FRAGMENT_SHADER);
-  gl.shaderSource(fs, fsSrc);
-  gl.compileShader(fs);
-  const prog = gl.createProgram();
-  gl.attachShader(prog, vs);
-  gl.attachShader(prog, fs);
-  gl.linkProgram(prog);
-  gl.deleteShader(vs);
-  gl.deleteShader(fs);
-  return finishGpuProgram(gl, { prog, isTiled: true });
+  return linkGpuSources(gl, vsSrc, fsSrc, true);
 }
 
 export async function loadWath(urlOrBytes, opts = {}) {
@@ -933,7 +927,8 @@ export async function loadWath(urlOrBytes, opts = {}) {
             const gkey = fnPc * 2 + (id === 0xAB ? 1 : 0);
             entry = curStage.glProgramsGpuInst.get(gkey);
             if (entry === undefined) {
-              entry = linkGpuProgramInstanced(gl, fragSrc, id === 0xAB);
+              const pending = linkGpuProgramInstanced(gl, fragSrc, id === 0xAB);
+              entry = pending && finishGpuProgram(gl, pending);
               curStage.glProgramsGpuInst.set(gkey, entry);
               curStage.justCompiled = true;
             }
@@ -1958,19 +1953,27 @@ export async function loadWath(urlOrBytes, opts = {}) {
       const rc = Number(instance.exports.main());
       return { rc, out: outChunks.join('') };
     },
-    prepareGpuPrograms(pcs, stage) {
+    prepareGpuPrograms(pcs, stage, instanced = []) {
       const gl = stage.gl;
       if (!stage.parallelCompile) return true;
-      for (const pc of pcs) {
-        if (stage.glPrograms.has(pc) || stage.linking.has(pc)) continue;
+      const queue = (pc, isSun) => {
+        const gpuInst = isSun !== undefined;
+        const cache = gpuInst ? stage.glProgramsGpuInst : stage.glPrograms;
+        const key = gpuInst ? pc * 2 + Number(isSun) : pc;
+        const pendingKey = gpuInst ? 'inst:' + key : key;
+        if (cache.has(key) || stage.linking.has(pendingKey)) return;
         const source = mod.gpuShaders.get(pc);
-        if (source) stage.linking.set(pc, linkGpuProgram(gl, source));
-      }
-      for (const [pc, entry] of stage.linking) {
+        if (!source) return;
+        const link = gpuInst ? linkGpuProgramInstanced(gl, source, isSun) : linkGpuProgram(gl, source);
+        if (link) stage.linking.set(pendingKey, { ...link, cache, key });
+      };
+      for (const pc of pcs) queue(pc);
+      for (const {pc, isSun} of instanced) queue(pc, isSun);
+      for (const [pendingKey, entry] of stage.linking) {
         if (!gl.getProgramParameter(entry.prog, stage.parallelCompile.COMPLETION_STATUS_KHR)) continue;
-        if (stage.glPrograms.has(pc)) gl.deleteProgram(entry.prog);
-        else stage.glPrograms.set(pc, finishGpuProgram(gl, entry));
-        stage.linking.delete(pc);
+        if (entry.cache.has(entry.key)) gl.deleteProgram(entry.prog);
+        else entry.cache.set(entry.key, finishGpuProgram(gl, entry));
+        stage.linking.delete(pendingKey);
         stage.curProg = null;
       }
       return stage.linking.size === 0;
@@ -2275,15 +2278,18 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     };
     activeStage = stage;
 
-    let bigShaderIds;
+    let bigShaderIds, instancedShaders;
     let warmupId = null;
     const prepareBigPrograms = () => {
       if (stage.parallelCompile) {
         if (!bigShaderIds) {
           const ids = app.invoke(['big-shaders']).out.trim();
           bigShaderIds = /^\d+(?:\s+\d+)*$/.test(ids) ? ids.split(/\s+/).map(Number) : [];
+          // The big-shaders command returns sun, visibility, sky and deferred PCs.
+          // Only the first two also have GPU-driven instanced variants.
+          instancedShaders = bigShaderIds.slice(0, 2).map((pc, i) => ({ pc, isSun: i === 0 }));
         }
-        stage.bigProgramsReady = app.prepareGpuPrograms(bigShaderIds, stage);
+        stage.bigProgramsReady = app.prepareGpuPrograms(bigShaderIds, stage, instancedShaders);
       } else {
         // Without the extension, leave synchronous compilation to the first draw.
         stage.bigProgramsReady = true;
@@ -2292,7 +2298,7 @@ export async function mountWathApp(wathUrl, rootId = 'wath-root', defaultRoute =
     };
     const warmBigPrograms = () => {
       warmupId = null;
-      if (activeStage !== stage || !isActiveVisible() || stage.bigProgramsReady ||
+      if (activeStage !== stage || stage.contextLost || !isActiveVisible() || stage.bigProgramsReady ||
           state.demo !== '0' || state.backend !== '1' || Number(state.parts) > 15) return;
       prepareBigPrograms();
     };

@@ -15,7 +15,7 @@ const pending = [1, 2, 0, 1];
 const frames = [];
 const waitForWarmup = new URLSearchParams(location.search).has('warm');
 let started = 0;
-let programs;
+let programs, instancedPrograms;
 let phase = '8k';
 let reentering = false;
 let frame50k = null;
@@ -71,6 +71,11 @@ app.invokeFrame = (args, stage) => {
         throw Error('Expected a 1080p WebGL2 frame');
       if (!stage.retainedReady || !stage.retainedVbo || !stage.gbufRing.every(Boolean))
         throw Error('Large scene did not upload textures and retained instances');
+      if (stage.parallelCompile && !instancedPrograms) {
+        instancedPrograms = new Map(stage.glProgramsGpuInst);
+        if (instancedPrograms.size !== 2 || ![...instancedPrograms.values()].every(e => e?.prog))
+          throw Error('Instanced sun and visibility shaders were not prepared before 50k');
+      }
       if (!programs) programs = new Map(stage.glPrograms);
       for (const [pc, entry] of programs)
         if (stage.glPrograms.get(pc) !== entry) throw Error('Shader program was replaced');
@@ -103,8 +108,17 @@ app.invokeFrame = (args, stage) => {
     if (stage.lastBackend !== 'athre-gpu' || stage.gl.getError() !== stage.gl.NO_ERROR)
       throw Error('Expected clean WebGL2 frame at 50000 parts');
     if (!stage.gbufRing.every(Boolean)) throw Error('50k scene missing gbufRing');
-    if (!stage.glProgramsGpuInst || stage.glProgramsGpuInst.size < 2)
-      throw Error('50k scene did not use zero-VBO GPU-driven instancing');
+    if (stage.parallelCompile && stage.justCompiled)
+      throw Error('Synchronous shader compilation during 50k draw');
+    if (!instancedPrograms) instancedPrograms = new Map(stage.glProgramsGpuInst);
+    if (instancedPrograms.size !== 2) throw Error('Expected two GPU-driven instanced programs');
+    for (const [key, entry] of instancedPrograms) {
+      if (stage.glProgramsGpuInst.get(key) !== entry) throw Error('Instanced shader was replaced');
+      // A prepared program alone does not prove that the draw used it.
+      if (!entry || entry.lastIoGen < 0 || (!(key & 1) &&
+          (entry.lastW !== stage.cvGl.width || entry.lastH !== stage.cvGl.height)))
+        throw Error('50k scene did not use GPU-driven instancing at the selected resolution');
+    }
     if (phase === '50k_1080_1') {
       if (stage.cvGl.width !== 1920 || stage.cvGl.height !== 1080)
         throw Error('Expected 1920x1080 for 50k pass 1');
